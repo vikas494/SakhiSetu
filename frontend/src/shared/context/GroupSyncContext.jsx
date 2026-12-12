@@ -5,6 +5,7 @@ const GroupSyncContext = createContext(null);
 
 export function GroupSyncProvider({ children }) {
     const [groupInfo, setGroupInfo] = useState(null);
+    const [unavailableDates, setUnavailableDates] = useState([]);
     const [members, setMembers] = useState([]);
     const [activeOrder, setActiveOrder] = useState(null);
     const [orders, setOrders] = useState([]);
@@ -18,18 +19,52 @@ export function GroupSyncProvider({ children }) {
     const [personalData, setPersonalData] = useState(null);
     const [currentStatus, setCurrentStatus] = useState(null);
     const [history, setHistory] = useState([]);
+    const [payouts, setPayouts] = useState([]);
     const [totalEarnings, setTotalEarnings] = useState(0);
     const [peers, setPeers] = useState([]);
+
+    const [authTick, setAuthTick] = useState(0);
+
+    useEffect(() => {
+        const handleAuthChange = () => {
+            setAuthTick((t) => t + 1);
+        };
+        window.addEventListener('sakhisetu-auth-changed', handleAuthChange);
+        window.addEventListener('storage', handleAuthChange);
+        return () => {
+            window.removeEventListener('sakhisetu-auth-changed', handleAuthChange);
+            window.removeEventListener('storage', handleAuthChange);
+        };
+    }, []);
 
     const refreshDashboard = useCallback(async () => {
         const token = getStoredToken();
         const user = getStoredUser();
-        if (!token || !user) return;
+        if (!token || !user) {
+            setGroupInfo(null);
+            setUnavailableDates([]);
+            setMembers([]);
+            setOrders([]);
+            setActiveOrder(null);
+            setActiveVote(null);
+            setSharedWork([]);
+            setPayoutBatch(null);
+            setSpokenMinutes([]);
+            setAnnouncements([]);
+            setPersonalData(null);
+            setCurrentStatus(null);
+            setHistory([]);
+            setPayouts([]);
+            setTotalEarnings(0);
+            setPeers([]);
+            return;
+        }
 
         try {
             if (user.role === 'leader') {
                 const data = await apiRequest('/leader/dashboard');
                 setGroupInfo(data.groupInfo || null);
+                setUnavailableDates(data.unavailableDates || []);
                 setMembers(data.members || []);
                 setOrders(data.orders || []);
                 setActiveOrder(data.activeOrder || null);
@@ -42,10 +77,12 @@ export function GroupSyncProvider({ children }) {
                 const data = await apiRequest('/sakhi/dashboard');
                 setPersonalData(data.personalData || null);
                 setGroupInfo(data.groupInfo || null);
+                setActiveOrder(data.activeOrder || null);
                 setCurrentStatus(data.currentStatus || null);
                 setActiveVote(data.activeVote || null);
                 setSharedWork(data.sharedWork || []);
                 setHistory(data.history || []);
+                setPayouts(data.payouts || []);
                 setTotalEarnings(Number(data.totalEarnings || 0));
                 setPeers(data.peers || []);
                 setAnnouncements(data.announcements || []);
@@ -74,7 +111,12 @@ export function GroupSyncProvider({ children }) {
             'VOTE_CAST',
             'WORK_SHARED',
             'ORDER_UPDATED',
+            'NEW_BUYER_ORDER',
+            'ORDER_ACCEPTED_PAYMENT_UNLOCKED',
+            'PAYMENT_SUBMITTED',
+            'PAYOUT_SENT',
             'PAYOUT_RELEASED',
+            'ORDER_SETTLED',
             'BROADCAST_SENT',
         ];
 
@@ -88,7 +130,52 @@ export function GroupSyncProvider({ children }) {
             syncEvents.forEach((evt) => eventSource.removeEventListener(evt, handler));
             eventSource.close();
         };
-    }, [refreshDashboard]);
+    }, [refreshDashboard, authTick]);
+
+    const updateGroupSettings = useCallback(
+        async (payload) => {
+            const res = await apiRequest('/leader/group-settings', {
+                method: 'PATCH',
+                body: payload,
+            });
+            await refreshDashboard();
+            return res.group;
+        },
+        [refreshDashboard]
+    );
+
+    const uploadGroupMedia = useCallback(
+        async (formData) => {
+            const res = await apiRequest('/leader/group-settings/upload', {
+                method: 'POST',
+                body: formData,
+            });
+            await refreshDashboard();
+            return res;
+        },
+        [refreshDashboard]
+    );
+
+    const blockUnavailableDate = useCallback(
+        async (date) => {
+            await apiRequest('/leader/unavailable-dates', {
+                method: 'POST',
+                body: { date },
+            });
+            await refreshDashboard();
+        },
+        [refreshDashboard]
+    );
+
+    const unblockUnavailableDate = useCallback(
+        async (date) => {
+            await apiRequest(`/leader/unavailable-dates/${encodeURIComponent(date)}`, {
+                method: 'DELETE',
+            });
+            await refreshDashboard();
+        },
+        [refreshDashboard]
+    );
 
     const startVote = useCallback(
         async ({ orderRef = '', language = 'Hindi', question = '', voteType = 'order_accept' }) => {
@@ -104,9 +191,10 @@ export function GroupSyncProvider({ children }) {
                 },
             });
             setActiveVote(res.vote);
+            await refreshDashboard();
             return res.vote;
         },
-        [activeOrder?.orderId]
+        [activeOrder?.orderId, refreshDashboard]
     );
 
     const castSakhiVote = useCallback(
@@ -158,13 +246,39 @@ export function GroupSyncProvider({ children }) {
         [refreshDashboard]
     );
 
+    const acceptBuyerOrder = useCallback(
+        async (orderId) => {
+            const res = await apiRequest(`/leader/orders/${encodeURIComponent(orderId)}/accept`, {
+                method: 'POST',
+            });
+            await refreshDashboard();
+            return res.order;
+        },
+        [refreshDashboard]
+    );
+
+    const confirmOrderPayment = useCallback(
+        async (orderId, stage) => {
+            const res = await apiRequest(
+                `/leader/orders/${encodeURIComponent(orderId)}/confirm-payment`,
+                {
+                    method: 'POST',
+                    body: { stage },
+                }
+            );
+            await refreshDashboard();
+            return res;
+        },
+        [refreshDashboard]
+    );
+
     const updateBuyerOrderStatus = useCallback(
-        async ({ stage, orderId }) => {
+        async ({ stage, deliveryStatus, orderId }) => {
             const targetId = orderId || activeOrder?.orderId;
             if (!targetId) return null;
             const res = await apiRequest(`/leader/orders/${encodeURIComponent(targetId)}/status`, {
                 method: 'PATCH',
-                body: { status: stage },
+                body: { status: stage, deliveryStatus },
             });
             await refreshDashboard();
             return res.order;
@@ -238,10 +352,11 @@ export function GroupSyncProvider({ children }) {
     );
 
     const requestPayoutVote = useCallback(
-        async ({ splitPolicy = 'Piece-Rate', totalPool = 0 }) => {
+        async ({ splitPolicy = 'Piece-Rate', totalPool = 0, orderId = null }) => {
             const policy = splitPolicy === 'Equal Split' ? 'equal' : 'piece_rate';
+            const targetOrderId = orderId || activeOrder?.orderId || null;
             const vote = await startVote({
-                orderRef: activeOrder?.orderId || null,
+                orderRef: targetOrderId,
                 voteType: 'payout_release',
                 question: `Approve ${splitPolicy} UPI Escrow Payout (₹${Number(totalPool || 0).toLocaleString(
                     'en-IN'
@@ -251,7 +366,7 @@ export function GroupSyncProvider({ children }) {
             const calc = await apiRequest('/leader/payouts/calculate', {
                 method: 'POST',
                 body: {
-                    orderId: activeOrder?.orderId || null,
+                    orderId: targetOrderId,
                     splitPolicy: policy,
                     totalPool: Number(totalPool) || 0,
                     voteId: vote?.id || null,
@@ -261,6 +376,19 @@ export function GroupSyncProvider({ children }) {
             return calc;
         },
         [activeOrder?.orderId, refreshDashboard, startVote]
+    );
+
+    const distributePayoutBatch = useCallback(
+        async (batchId) => {
+            const targetBatch = batchId || payoutBatch?.id;
+            if (!targetBatch) return null;
+            const res = await apiRequest(`/leader/payouts/${encodeURIComponent(targetBatch)}/distribute`, {
+                method: 'POST',
+            });
+            await refreshDashboard();
+            return res;
+        },
+        [payoutBatch?.id, refreshDashboard]
     );
 
     const releaseUpiEscrowPayout = useCallback(
@@ -276,9 +404,22 @@ export function GroupSyncProvider({ children }) {
         [payoutBatch?.id, refreshDashboard]
     );
 
+    const confirmPayoutReceived = useCallback(
+        async (payoutId) => {
+            const res = await apiRequest(
+                `/sakhi/payouts/${encodeURIComponent(payoutId)}/confirm-received`,
+                { method: 'POST' }
+            );
+            await refreshDashboard();
+            return res;
+        },
+        [refreshDashboard]
+    );
+
     const value = useMemo(
         () => ({
             groupInfo,
+            unavailableDates,
             members,
             orders,
             activeOrder,
@@ -290,14 +431,21 @@ export function GroupSyncProvider({ children }) {
             personalData,
             currentStatus,
             history,
+            payouts,
             totalEarnings,
             peers,
             refreshDashboard,
+            updateGroupSettings,
+            uploadGroupMedia,
+            blockUnavailableDate,
+            unblockUnavailableDate,
             startVote,
             castSakhiVote,
             updateMemberProgress,
             recordPeerShare,
             createOrder,
+            acceptBuyerOrder,
+            confirmOrderPayment,
             updateBuyerOrderStatus,
             allocateOrder,
             saveQcChecklist,
@@ -305,10 +453,13 @@ export function GroupSyncProvider({ children }) {
             broadcastMessage,
             addSpokenMinute,
             requestPayoutVote,
+            distributePayoutBatch,
             releaseUpiEscrowPayout,
+            confirmPayoutReceived,
         }),
         [
             groupInfo,
+            unavailableDates,
             members,
             orders,
             activeOrder,
@@ -320,14 +471,21 @@ export function GroupSyncProvider({ children }) {
             personalData,
             currentStatus,
             history,
+            payouts,
             totalEarnings,
             peers,
             refreshDashboard,
+            updateGroupSettings,
+            uploadGroupMedia,
+            blockUnavailableDate,
+            unblockUnavailableDate,
             startVote,
             castSakhiVote,
             updateMemberProgress,
             recordPeerShare,
             createOrder,
+            acceptBuyerOrder,
+            confirmOrderPayment,
             updateBuyerOrderStatus,
             allocateOrder,
             saveQcChecklist,
@@ -335,7 +493,9 @@ export function GroupSyncProvider({ children }) {
             broadcastMessage,
             addSpokenMinute,
             requestPayoutVote,
+            distributePayoutBatch,
             releaseUpiEscrowPayout,
+            confirmPayoutReceived,
         ]
     );
 

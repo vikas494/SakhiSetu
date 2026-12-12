@@ -1,5 +1,7 @@
 import { useState } from 'react';
 import { useGroupSync } from '../shared/context/GroupSyncContext';
+import { apiRequest } from '../shared/api/client';
+import { INDIAN_VOICE_LANGUAGES, useVoiceIO } from '../shared/hooks/useVoiceIO';
 import {
     Vote,
     ClipboardList,
@@ -11,15 +13,21 @@ import {
     Star,
     Bot,
     Mic,
+    MicOff,
     Send,
     Inbox,
+    Volume2,
+    VolumeX,
 } from 'lucide-react';
 
 /* 1. HOME TAB — Present Task Going On + Active Group Leader Voting */
 export function SakhiHome() {
     // Synced live from GroupSyncContext (Current Status + Active Leader Vote); no dummy data
-    const { personalData, currentStatus, activeVote, castSakhiVote } = useGroupSync();
+    const { personalData, currentStatus, activeOrder, activeVote, castSakhiVote } = useGroupSync();
     const myVote = personalData?.id ? activeVote?.votesByMember?.[personalData.id] : null;
+    const hasActiveProductionTask = Boolean(
+        currentStatus && currentStatus.currentTaskId && activeOrder?.status === 'in_production'
+    );
 
     return (
         <div className="space-y-6">
@@ -109,7 +117,7 @@ export function SakhiHome() {
                     </div>
                 </div>
 
-                {currentStatus ? (
+                {hasActiveProductionTask ? (
                     <div className="mt-5 space-y-4">
                         <div className="grid gap-3 sm:grid-cols-3">
                             <div className="rounded-xl bg-[#FAF8F3] p-3.5">
@@ -160,8 +168,16 @@ export function SakhiHome() {
 
 /* 2. CURRENT ORDER TAB — Full Order Details & Live Status */
 export function SakhiCurrentOrder() {
-    const { currentStatus: currentOrder, peers, updateMemberProgress, recordPeerShare } =
-        useGroupSync();
+    const {
+        currentStatus: currentOrder,
+        activeOrder,
+        peers,
+        updateMemberProgress,
+        recordPeerShare,
+    } = useGroupSync();
+    const hasActiveProductionTask = Boolean(
+        currentOrder && currentOrder.currentTaskId && activeOrder?.status === 'in_production'
+    );
     const [progressPct, setProgressPct] = useState('');
     const [remainingText, setRemainingText] = useState('');
     const [shareToId, setShareToId] = useState('');
@@ -212,7 +228,7 @@ export function SakhiCurrentOrder() {
                 <h1 className="mt-1 font-serif text-2xl font-bold sm:text-3xl">Current Order</h1>
             </div>
 
-            {currentOrder ? (
+            {hasActiveProductionTask ? (
                 <div className="rounded-2xl border border-[#072B27]/12 bg-white p-6 shadow-sm space-y-5">
                     <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#072B27]/10 pb-4">
                         <div>
@@ -396,26 +412,94 @@ export function SakhiOrderHistory() {
 
 /* 4. AI ASSISTANT TAB — JARVIS-Like Voice & Text Assistant */
 export function SakhiAIAssistant() {
+    const { refreshDashboard } = useGroupSync();
+    const {
+        language,
+        setLanguage,
+        listening,
+        startListening,
+        stopListening,
+        speak,
+        stopSpeaking,
+    } = useVoiceIO('en-IN');
+
     const [messages, setMessages] = useState([]);
     const [input, setInput] = useState('');
-    const [listening, setListening] = useState(false);
+    const [autoSpeak, setAutoSpeak] = useState(true);
+    const [sending, setSending] = useState(false);
+
+    const sendPrompt = async (textToSend) => {
+        const trimmed = String(textToSend || '').trim();
+        if (!trimmed || sending) return;
+
+        setMessages((prev) => [...prev, { id: Date.now(), sender: 'sakhi', text: trimmed }]);
+        setInput('');
+        setSending(true);
+
+        try {
+            const data = await apiRequest('/agents/sakhi/chat', {
+                method: 'POST',
+                body: { message: trimmed, language },
+            });
+            const replyText = data.reply || 'No response received.';
+            setMessages((prev) => [
+                ...prev,
+                {
+                    id: Date.now() + 1,
+                    sender: 'ai',
+                    text: replyText,
+                    actionExecuted: data.actionExecuted || null,
+                },
+            ]);
+            if (autoSpeak) {
+                speak(replyText);
+            }
+            if (data.actionExecuted) {
+                await refreshDashboard();
+            }
+        } catch (err) {
+            setMessages((prev) => [
+                ...prev,
+                {
+                    id: Date.now() + 1,
+                    sender: 'ai',
+                    text: err.message || 'Unable to reach Sakhi AI assistant.',
+                    isError: true,
+                },
+            ]);
+        } finally {
+            setSending(false);
+        }
+    };
 
     const handleSend = (e) => {
         e.preventDefault();
-        const trimmed = input.trim();
-        if (!trimmed) return;
-        // Appends only the user's real prompt; Lyzr AI + Bhashini response will connect in Backend phase
-        setMessages((prev) => [
-            ...prev,
-            { id: Date.now(), sender: 'sakhi', text: trimmed },
-        ]);
-        setInput('');
+        sendPrompt(input);
+    };
+
+    const handleToggleMic = () => {
+        if (listening) {
+            stopListening();
+            return;
+        }
+        startListening(
+            (transcript) => {
+                setInput(transcript);
+                sendPrompt(transcript);
+            },
+            (errMsg) => {
+                setMessages((prev) => [
+                    ...prev,
+                    { id: Date.now(), sender: 'ai', text: errMsg, isError: true },
+                ]);
+            }
+        );
     };
 
     return (
         <div className="flex h-[calc(100vh-11.5rem)] flex-col overflow-hidden rounded-2xl border border-[#072B27]/12 bg-white shadow-sm">
             {/* Assistant Header */}
-            <div className="flex items-center justify-between bg-[#072B27] px-5 py-4 text-white">
+            <div className="flex flex-wrap items-center justify-between gap-3 bg-[#072B27] px-5 py-3.5 text-white">
                 <div className="flex items-center gap-3">
                     <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-[#E59500] text-[#072B27]">
                         <Bot className="h-5 w-5" />
@@ -423,9 +507,40 @@ export function SakhiAIAssistant() {
                     <div>
                         <h1 className="font-serif text-lg font-bold">SakhiSetu AI Assistant</h1>
                         <p className="text-[11px] text-emerald-200/80">
-                            Ask about tasks, earnings, votes, or update progress by voice or text
+                            Lyzr AI + Vernacular Voice (Tasks, Earnings &amp; Live Voting)
                         </p>
                     </div>
+                </div>
+
+                <div className="flex items-center gap-2">
+                    <select
+                        value={language}
+                        onChange={(e) => setLanguage(e.target.value)}
+                        aria-label="Voice language"
+                        className="rounded-lg border border-white/20 bg-[#0D3F39] px-2.5 py-1.5 text-[11px] font-semibold text-white outline-none"
+                    >
+                        {INDIAN_VOICE_LANGUAGES.map((l) => (
+                            <option key={l.code} value={l.code}>
+                                {l.label}
+                            </option>
+                        ))}
+                    </select>
+
+                    <button
+                        type="button"
+                        onClick={() => {
+                            if (autoSpeak) stopSpeaking();
+                            setAutoSpeak((v) => !v);
+                        }}
+                        className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-[11px] font-bold transition ${
+                            autoSpeak
+                                ? 'bg-[#0F8B78] text-white'
+                                : 'border border-white/20 bg-white/5 text-emerald-100'
+                        }`}
+                    >
+                        {autoSpeak ? <Volume2 className="h-3.5 w-3.5" /> : <VolumeX className="h-3.5 w-3.5" />}
+                        Auto-speak
+                    </button>
                 </div>
             </div>
 
@@ -438,20 +553,27 @@ export function SakhiAIAssistant() {
                             Ready to assist you
                         </p>
                         <p className="mt-1 max-w-sm text-xs">
-                            Type a question or tap the microphone to query your orders, earnings, or update task
-                            status once Lyzr AI is connected.
+                            Ask about your current task, total earnings, or say &ldquo;Update my progress to 60%&rdquo; or &ldquo;Vote YES&rdquo;.
                         </p>
                     </div>
                 ) : (
                     messages.map((m) => (
                         <div
                             key={m.id}
-                            className={`max-w-[82%] rounded-2xl px-4 py-2.5 text-sm ${m.sender === 'sakhi'
+                            className={`max-w-[82%] rounded-2xl px-4 py-2.5 text-sm ${
+                                m.sender === 'sakhi'
                                     ? 'ml-auto bg-[#072B27] text-white'
+                                    : m.isError
+                                    ? 'mr-auto border border-rose-200 bg-rose-50 text-rose-800'
                                     : 'mr-auto border border-[#072B27]/10 bg-white text-[#072B27]'
-                                }`}
+                            }`}
                         >
-                            {m.text}
+                            <p className="whitespace-pre-wrap">{m.text}</p>
+                            {m.actionExecuted && (
+                                <span className="mt-2 inline-flex items-center gap-1 rounded-full bg-emerald-100 px-2.5 py-0.5 text-[11px] font-bold text-[#0F8B78]">
+                                    <CheckCircle2 className="h-3 w-3" /> Updated in live group ledger
+                                </span>
+                            )}
                         </div>
                     ))
                 )}
@@ -464,28 +586,30 @@ export function SakhiAIAssistant() {
             >
                 <button
                     type="button"
-                    onClick={() => setListening(!listening)}
+                    onClick={handleToggleMic}
                     aria-label="Toggle voice input"
-                    className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-xl transition ${listening
+                    className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-xl transition ${
+                        listening
                             ? 'animate-pulse bg-[#C84B11] text-white'
                             : 'bg-[#072B27]/10 text-[#072B27] hover:bg-[#072B27]/20'
-                        }`}
+                    }`}
                 >
-                    <Mic className="h-5 w-5" />
+                    {listening ? <MicOff className="h-5 w-5" /> : <Mic className="h-5 w-5" />}
                 </button>
 
                 <input
                     type="text"
                     value={input}
                     onChange={(e) => setInput(e.target.value)}
-                    placeholder={listening ? 'Listening... (Bhashini Voice ready)' : 'Ask or update your task...'}
+                    placeholder={listening ? 'Listening... speak in your language' : 'Ask or update your task...'}
                     className="flex-1 rounded-xl border border-[#072B27]/20 bg-[#FAF8F3] px-4 py-2.5 text-sm outline-none focus:border-[#0F8B78] focus:bg-white"
                 />
 
                 <button
                     type="submit"
+                    disabled={sending}
                     aria-label="Send message"
-                    className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-[#E59500] text-[#072B27] transition hover:bg-[#f5a623]"
+                    className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-[#E59500] text-[#072B27] transition hover:bg-[#f5a623] disabled:opacity-60"
                 >
                     <Send className="h-4 w-4" />
                 </button>

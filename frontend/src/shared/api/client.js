@@ -21,11 +21,13 @@ export function getStoredUser() {
 export function setStoredAuth(token, user) {
     if (token) localStorage.setItem(TOKEN_KEY, token);
     if (user) localStorage.setItem(USER_KEY, JSON.stringify(user));
+    window.dispatchEvent(new Event('sakhisetu-auth-changed'));
 }
 
 export function clearStoredAuth() {
     localStorage.removeItem(TOKEN_KEY);
     localStorage.removeItem(USER_KEY);
+    window.dispatchEvent(new Event('sakhisetu-auth-changed'));
 }
 
 export async function apiRequest(path, options = {}) {

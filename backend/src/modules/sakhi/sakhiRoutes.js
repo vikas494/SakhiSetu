@@ -41,6 +41,21 @@ async function buildVotePayload(client, voteRow, totalMembers) {
     };
 }
 
+async function assertActiveInProductionTask(userId, gid) {
+    const checkRes = await db.query(
+        `SELECT scs.current_task_id, o.status AS order_status
+         FROM sakhi_current_status scs
+         LEFT JOIN orders o ON o.order_id = scs.current_task_id
+         WHERE scs.user_id = $1 AND scs.gid = $2`,
+        [userId, gid]
+    );
+    const row = checkRes.rows[0];
+    if (!row || !row.current_task_id || row.order_status !== 'in_production') {
+        return false;
+    }
+    return true;
+}
+
 // GET /api/sakhi/dashboard
 router.get('/dashboard', async (req, res) => {
     try {
@@ -85,9 +100,10 @@ router.get('/dashboard', async (req, res) => {
         );
 
         const statusRes = await db.query(
-            `SELECT scs.*, u.name
+            `SELECT scs.*, u.name, o.status AS order_status, o.title AS order_title, o.delivery_status
              FROM sakhi_current_status scs
              JOIN users u ON u.id = scs.user_id
+             LEFT JOIN orders o ON o.order_id = scs.current_task_id
              WHERE scs.user_id = $1`,
             [userId]
         );
@@ -116,6 +132,17 @@ router.get('/dashboard', async (req, res) => {
             `SELECT * FROM sakhi_history
              WHERE user_id = $1
              ORDER BY created_at DESC`,
+            [userId]
+        );
+
+        const payoutsRes = await db.query(
+            `SELECT lt.tx_id AS id, lt.batch_id, pb.order_id, lt.gross_amount,
+                    lt.shared_out_deduction, lt.shared_in_credit, lt.net_payable,
+                    lt.status, lt.disbursement_status, lt.sent_at, lt.received_at
+             FROM ledger_transactions lt
+             JOIN payout_batches pb ON pb.batch_id = lt.batch_id
+             WHERE lt.user_id = $1
+             ORDER BY lt.created_at DESC`,
             [userId]
         );
 
@@ -156,11 +183,20 @@ router.get('/dashboard', async (req, res) => {
                   }
                 : null,
             peers: peersRes.rows,
+            activeOrder: scs?.current_task_id
+                ? {
+                      orderId: scs.current_task_id,
+                      title: scs.order_title,
+                      status: scs.order_status,
+                      deliveryStatus: scs.delivery_status,
+                  }
+                : null,
             currentStatus: scs
                 ? {
                       id: scs.user_id,
                       name: scs.name,
                       currentTaskId: scs.current_task_id,
+                      orderStatus: scs.order_status,
                       assignedUnits: scs.assigned_units,
                       completedUnits: scs.completed_units,
                       percentCompleted: Number(scs.percent_completed),
@@ -189,6 +225,19 @@ router.get('/dashboard', async (req, res) => {
                 paymentStatus: h.payment_status,
                 vote: h.vote,
             })),
+            payouts: payoutsRes.rows.map((row) => ({
+                id: row.id,
+                batchId: row.batch_id,
+                orderId: row.order_id,
+                grossAmount: Number(row.gross_amount),
+                sharedOut: Number(row.shared_out_deduction),
+                sharedIn: Number(row.shared_in_credit),
+                netPayable: Number(row.net_payable),
+                status: row.status,
+                disbursementStatus: row.disbursement_status,
+                sentAt: row.sent_at,
+                receivedAt: row.received_at,
+            })),
             totalEarnings,
             announcements: announcementsRes.rows,
         });
@@ -203,6 +252,12 @@ router.patch('/progress', async (req, res) => {
     try {
         const userId = req.user.id;
         const gid = req.user.gid;
+
+        const hasActiveTask = await assertActiveInProductionTask(userId, gid);
+        if (!hasActiveTask) {
+            return res.status(400).json({ error: 'No active in-production task assigned by Leader.' });
+        }
+
         const {
             completedUnits,
             percentCompleted,
@@ -248,6 +303,11 @@ router.patch('/progress', async (req, res) => {
 // POST /api/sakhi/share-work
 router.post('/share-work', async (req, res) => {
     try {
+        const hasActiveTask = await assertActiveInProductionTask(req.user.id, req.user.gid);
+        if (!hasActiveTask) {
+            return res.status(400).json({ error: 'No active in-production task assigned by Leader.' });
+        }
+
         const { toId, sharedTaskId, amountOfWorkShared, moneyValueOfShare, idempotencyKey } = req.body || {};
         const result = await transferWorkShare({
             gid: req.user.gid,
@@ -298,7 +358,6 @@ router.post('/votes/:voteId', async (req, res) => {
                 throw err;
             }
 
-            // PRIMARY KEY (vote_id, user_id) enforces 1 vote per Sakhi under concurrent clicks
             await client.query(
                 `INSERT INTO vote_responses (vote_id, user_id, choice, channel, call_status)
                  VALUES ($1, $2, $3, $4, 'answered')
@@ -318,9 +377,7 @@ router.post('/votes/:voteId', async (req, res) => {
             );
             const yesCount = yesRes.rows[0]?.yes_cnt || 0;
 
-            let nextStatus = voteRow.status;
             if (totalMembers > 0 && yesCount > totalMembers / 2) {
-                nextStatus = 'passed';
                 await client.query("UPDATE votes SET status = 'passed' WHERE vote_id = $1", [voteId]);
             }
 
@@ -336,6 +393,106 @@ router.post('/votes/:voteId', async (req, res) => {
         }
         console.error('[Sakhi Vote Error]', err);
         return res.status(500).json({ error: 'Failed to record vote.' });
+    }
+});
+
+// POST /api/sakhi/payouts/:payoutId/confirm-received
+router.post('/payouts/:payoutId/confirm-received', async (req, res) => {
+    const payoutId = Number(req.params.payoutId);
+    if (!Number.isInteger(payoutId)) {
+        return res.status(400).json({ error: 'Valid payoutId is required.' });
+    }
+
+    try {
+        const result = await db.withTransaction(async (client) => {
+            const txRes = await client.query(
+                'SELECT * FROM ledger_transactions WHERE tx_id = $1 AND user_id = $2 FOR UPDATE',
+                [payoutId, req.user.id]
+            );
+            if (txRes.rows.length === 0) {
+                const err = new Error('Payout record not found.');
+                err.statusCode = 404;
+                throw err;
+            }
+            const tx = txRes.rows[0];
+            if (tx.disbursement_status === 'received_by_sakhi') {
+                return { payout: tx, orderSettled: false, alreadyConfirmed: true };
+            }
+            if (tx.disbursement_status !== 'sent_by_leader') {
+                const err = new Error('Leader has not marked this payout as sent yet.');
+                err.statusCode = 400;
+                throw err;
+            }
+
+            const updatedTxRes = await client.query(
+                `UPDATE ledger_transactions
+                 SET disbursement_status = 'received_by_sakhi',
+                     status = 'released',
+                     received_at = NOW()
+                 WHERE tx_id = $1
+                 RETURNING *`,
+                [payoutId]
+            );
+
+            const batchRes = await client.query(
+                'SELECT * FROM payout_batches WHERE batch_id = $1 FOR UPDATE',
+                [tx.batch_id]
+            );
+            const batch = batchRes.rows[0];
+
+            if (batch?.order_id) {
+                await client.query(
+                    `UPDATE sakhi_history
+                     SET payment_status = 'paid',
+                         money_earned = $1
+                     WHERE user_id = $2 AND task_id = $3`,
+                    [tx.net_payable, req.user.id, batch.order_id]
+                );
+            }
+
+            const pendingRes = await client.query(
+                `SELECT COUNT(*)::int AS remaining
+                 FROM ledger_transactions
+                 WHERE batch_id = $1 AND disbursement_status <> 'received_by_sakhi'`,
+                [tx.batch_id]
+            );
+            const allConfirmed = (pendingRes.rows[0]?.remaining || 0) === 0;
+
+            let orderSettled = false;
+            if (allConfirmed) {
+                await client.query(
+                    `UPDATE payout_batches
+                     SET status = 'released', released_at = COALESCE(released_at, NOW())
+                     WHERE batch_id = $1`,
+                    [tx.batch_id]
+                );
+                if (batch?.order_id) {
+                    await client.query(
+                        `UPDATE orders
+                         SET status = 'settled', delivery_status = 'delivered', updated_at = NOW()
+                         WHERE order_id = $1`,
+                        [batch.order_id]
+                    );
+                    orderSettled = true;
+                }
+            }
+
+            return {
+                payout: updatedTxRes.rows[0],
+                orderId: batch?.order_id || null,
+                orderSettled,
+                alreadyConfirmed: false,
+            };
+        });
+
+        emitGroupEvent(req.user.gid, result.orderSettled ? 'ORDER_SETTLED' : 'PAYOUT_RELEASED', result);
+        return res.json(result);
+    } catch (err) {
+        if (err.statusCode) {
+            return res.status(err.statusCode).json({ error: err.message });
+        }
+        console.error('[Confirm Payout Received Error]', err);
+        return res.status(500).json({ error: 'Failed to confirm payout receipt.' });
     }
 });
 

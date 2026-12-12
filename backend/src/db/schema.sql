@@ -17,6 +17,16 @@ CREATE TABLE IF NOT EXISTS shg_groups (
     group_name VARCHAR(180) NOT NULL,
     group_work TEXT NOT NULL,
     leader_id VARCHAR(20) NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+    category VARCHAR(20) NOT NULL DEFAULT 'service' CHECK (category IN ('service', 'product')),
+    cover_image_url TEXT,
+    per_person_daily_wage NUMERIC(10,2) NOT NULL DEFAULT 0,
+    margin_percent NUMERIC(5,2) NOT NULL DEFAULT 20,
+    travel_expense NUMERIC(10,2) NOT NULL DEFAULT 0,
+    initial_payment_percent NUMERIC(5,2) NOT NULL DEFAULT 30,
+    upi_id VARCHAR(120),
+    upi_qr_url TEXT,
+    happiness_score NUMERIC(3,2) NOT NULL DEFAULT 0,
+    total_ratings INT NOT NULL DEFAULT 0,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
@@ -42,16 +52,39 @@ CREATE TABLE IF NOT EXISTS orders (
     title VARCHAR(200) NOT NULL,
     task_type VARCHAR(120) NOT NULL,
     quantity INT NOT NULL CHECK (quantity > 0),
+    booked_dates JSONB NOT NULL DEFAULT '[]'::jsonb,
+    workers_booked INT NOT NULL DEFAULT 1,
+    notes TEXT,
     material_cost NUMERIC(10,2) NOT NULL DEFAULT 0,
     labour_cost NUMERIC(10,2) NOT NULL DEFAULT 0,
     margin_percent NUMERIC(5,2) NOT NULL DEFAULT 20,
     unit_quote NUMERIC(10,2) NOT NULL DEFAULT 0,
-    status VARCHAR(32) NOT NULL DEFAULT 'Sample Sign-Off',
+    total_price NUMERIC(12,2) NOT NULL DEFAULT 0,
+    initial_payment_percent NUMERIC(5,2) NOT NULL DEFAULT 30,
+    initial_amount NUMERIC(12,2) NOT NULL DEFAULT 0,
+    remaining_amount NUMERIC(12,2) NOT NULL DEFAULT 0,
+    amount_paid NUMERIC(12,2) NOT NULL DEFAULT 0,
+    initial_payment_utr VARCHAR(64),
+    initial_payment_status VARCHAR(24) NOT NULL DEFAULT 'locked' CHECK (initial_payment_status IN ('locked', 'pending', 'submitted', 'verified')),
+    final_payment_utr VARCHAR(64),
+    final_payment_status VARCHAR(24) NOT NULL DEFAULT 'locked' CHECK (final_payment_status IN ('locked', 'pending', 'submitted', 'verified')),
+    delivery_status VARCHAR(32) NOT NULL DEFAULT 'not_started' CHECK (delivery_status IN ('not_started', 'scheduled', 'in_progress', 'quality_checked', 'completed', 'delivered')),
+    buyer_rating NUMERIC(3,2),
+    idempotency_key VARCHAR(64) UNIQUE,
+    status VARCHAR(32) NOT NULL DEFAULT 'pending_leader_review',
     qc_passed BOOLEAN NOT NULL DEFAULT FALSE,
     qc_checklist JSONB NOT NULL DEFAULT '[]'::jsonb,
     raw_material_triggered BOOLEAN NOT NULL DEFAULT FALSE,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS shg_unavailable_dates (
+    gid VARCHAR(20) NOT NULL REFERENCES shg_groups(gid) ON DELETE CASCADE,
+    unavailable_date DATE NOT NULL,
+    reason VARCHAR(32) NOT NULL CHECK (reason IN ('leader_blocked', 'order_booked')),
+    order_id VARCHAR(24) REFERENCES orders(order_id) ON DELETE SET NULL,
+    PRIMARY KEY (gid, unavailable_date)
 );
 
 CREATE TABLE IF NOT EXISTS sakhi_current_status (
@@ -95,7 +128,7 @@ CREATE TABLE IF NOT EXISTS votes (
 CREATE TABLE IF NOT EXISTS vote_responses (
     vote_id VARCHAR(24) NOT NULL REFERENCES votes(vote_id) ON DELETE CASCADE,
     user_id VARCHAR(20) NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    choice VARCHAR(8) NOT NULL CHECK (choice IN ('YES', 'NO')),
+    choice VARCHAR(8) CHECK (choice IN ('YES', 'NO')),
     channel VARCHAR(12) NOT NULL DEFAULT 'App' CHECK (channel IN ('App', 'IVR')),
     call_status VARCHAR(32) NOT NULL DEFAULT 'answered',
     voted_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
@@ -141,6 +174,9 @@ CREATE TABLE IF NOT EXISTS ledger_transactions (
     shared_in_credit NUMERIC(12,2) NOT NULL DEFAULT 0,
     net_payable NUMERIC(12,2) NOT NULL DEFAULT 0,
     status VARCHAR(24) NOT NULL DEFAULT 'pending',
+    disbursement_status VARCHAR(24) NOT NULL DEFAULT 'pending' CHECK (disbursement_status IN ('pending', 'sent_by_leader', 'received_by_sakhi')),
+    sent_at TIMESTAMPTZ,
+    received_at TIMESTAMPTZ,
     idempotency_key VARCHAR(64) UNIQUE NOT NULL,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
@@ -168,6 +204,8 @@ CREATE TABLE IF NOT EXISTS broadcast_messages (
 
 CREATE INDEX IF NOT EXISTS idx_sakhi_profiles_gid ON sakhi_profiles(gid);
 CREATE INDEX IF NOT EXISTS idx_orders_gid ON orders(gid);
+CREATE INDEX IF NOT EXISTS idx_orders_buyer_id ON orders(buyer_id);
 CREATE INDEX IF NOT EXISTS idx_work_sharing_gid ON work_sharing(gid);
 CREATE INDEX IF NOT EXISTS idx_votes_gid ON votes(gid);
 CREATE INDEX IF NOT EXISTS idx_payout_batches_gid ON payout_batches(gid);
+CREATE INDEX IF NOT EXISTS idx_ledger_tx_user_id ON ledger_transactions(user_id);

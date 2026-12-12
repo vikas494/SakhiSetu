@@ -10,8 +10,12 @@ import {
     Wallet,
     MapPin,
     Mail,
+    CheckCircle2,
+    Volume2,
 } from 'lucide-react';
+import { useState } from 'react';
 import { useGroupSync } from '../shared/context/GroupSyncContext';
+import { useVoiceIO } from '../shared/hooks/useVoiceIO';
 
 /* 1. ACCOUNT PAGE — Exact Columns from Workers(Sakhis) -> personal Data */
 export function SakhiAccount() {
@@ -157,25 +161,121 @@ export function SakhiSharedWork() {
 
 /* 3. TOTAL EARNINGS PAGE — Cumulative Amount + Task-by-Task Breakdown */
 export function SakhiTotalEarnings() {
-    const { history: earningsHistory, totalEarnings: syncedTotal } = useGroupSync();
+    const {
+        history: earningsHistory,
+        payouts,
+        totalEarnings: syncedTotal,
+        confirmPayoutReceived,
+    } = useGroupSync();
+    const [confirmMsg, setConfirmMsg] = useState('');
+    const { speak, speaking, stopSpeaking } = useVoiceIO('en-IN');
 
     const totalEarned =
         syncedTotal ||
         earningsHistory.reduce((sum, item) => sum + (Number(item.moneyEarned) || 0), 0);
 
+    const handleListenPaySlip = () => {
+        if (speaking) {
+            stopSpeaking();
+            return;
+        }
+        const pendingDisbursement = payouts.find((p) => p.disbursementStatus === 'sent_by_leader');
+        const summary = pendingDisbursement
+            ? `Your total earned amount is ${totalEarned} rupees. You have a new payout of ${pendingDisbursement.netPayable} rupees sent by your Leader for batch ${pendingDisbursement.batchId}. Please tap Mark Payment Received.`
+            : `Your total verified earnings on SakhiSetu are ${totalEarned} rupees across ${earningsHistory.length} completed tasks.`;
+        speak(summary);
+    };
+
+    const handleConfirmReceived = async (payoutId) => {
+        setConfirmMsg('');
+        try {
+            const res = await confirmPayoutReceived(payoutId);
+            setConfirmMsg(
+                res.orderSettled
+                    ? 'Payment receipt confirmed! All group Sakhis confirmed—order is now Settled.'
+                    : 'Payment receipt confirmed and synced with your Leader.'
+            );
+        } catch (err) {
+            setConfirmMsg(err.message || 'Failed to confirm receipt.');
+        }
+    };
+
     return (
         <div className="space-y-6">
-            <div className="rounded-2xl bg-[#072B27] p-6 text-white shadow-md">
-                <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-widest text-[#F5A623]">
-                    <Wallet className="h-4 w-4" /> Total Earnings Until Today
+            <div className="flex flex-wrap items-center justify-between gap-4 rounded-2xl bg-[#072B27] p-6 text-white shadow-md">
+                <div>
+                    <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-widest text-[#F5A623]">
+                        <Wallet className="h-4 w-4" /> Total Earnings Until Today
+                    </div>
+                    <div className="mt-2 font-serif text-4xl font-bold">
+                        ₹{totalEarned.toLocaleString('en-IN')}
+                    </div>
+                    <p className="mt-1 text-xs text-emerald-200/75">
+                        Calculated directly from verified tasks in your History ledger
+                    </p>
                 </div>
-                <div className="mt-2 font-serif text-4xl font-bold">
-                    ₹{totalEarned.toLocaleString('en-IN')}
-                </div>
-                <p className="mt-1 text-xs text-emerald-200/75">
-                    Calculated directly from verified tasks in your History ledger
-                </p>
+                <button
+                    type="button"
+                    onClick={handleListenPaySlip}
+                    className="inline-flex items-center gap-2 rounded-xl bg-[#E59500] px-4 py-2.5 text-xs font-bold text-[#072B27] transition hover:bg-[#f5a623]"
+                >
+                    <Volume2 className="h-4 w-4" />
+                    {speaking ? 'Stop Audio' : 'Listen to Pay Slip'}
+                </button>
             </div>
+
+            {confirmMsg && (
+                <div className="flex items-center gap-2 rounded-xl border border-[#0F8B78]/30 bg-emerald-50 px-4 py-3 text-xs font-semibold text-[#072B27]">
+                    <CheckCircle2 className="h-4 w-4 text-[#0F8B78]" />
+                    {confirmMsg}
+                </div>
+            )}
+
+            {payouts.length > 0 && (
+                <div className="space-y-3 rounded-2xl border border-[#072B27]/12 bg-white p-5 shadow-sm">
+                    <h2 className="font-serif text-lg font-bold">Group Payout Disbursements</h2>
+                    {payouts.map((p) => (
+                        <div
+                            key={p.id}
+                            className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#072B27]/10 bg-[#FAF8F3] px-4 py-3 text-xs"
+                        >
+                            <div>
+                                <p className="font-bold text-[#072B27]">
+                                    Batch {p.batchId} {p.orderId ? `• ${p.orderId}` : ''}
+                                </p>
+                                <p className="text-[#072B27]/70">
+                                    Net Payable:{' '}
+                                    <strong className="text-[#0F8B78]">
+                                        ₹{p.netPayable.toLocaleString('en-IN')}
+                                    </strong>
+                                </p>
+                            </div>
+
+                            {p.disbursementStatus === 'sent_by_leader' ? (
+                                <button
+                                    type="button"
+                                    onClick={() => handleConfirmReceived(p.id)}
+                                    className="rounded-xl bg-[#E59500] px-4 py-2 text-xs font-bold text-[#072B27] transition hover:bg-[#f5a623]"
+                                >
+                                    Mark Payment Received
+                                </button>
+                            ) : (
+                                <span
+                                    className={`rounded-full px-3 py-1 text-[11px] font-bold ${
+                                        p.disbursementStatus === 'received_by_sakhi'
+                                            ? 'bg-emerald-100 text-[#0F8B78]'
+                                            : 'bg-white text-[#072B27]/60'
+                                    }`}
+                                >
+                                    {p.disbursementStatus === 'received_by_sakhi'
+                                        ? 'Received ✓'
+                                        : 'Pending Leader Disbursement'}
+                                </span>
+                            )}
+                        </div>
+                    ))}
+                </div>
+            )}
 
             <div className="overflow-hidden rounded-2xl border border-[#072B27]/12 bg-white shadow-sm">
                 <div className="overflow-x-auto">

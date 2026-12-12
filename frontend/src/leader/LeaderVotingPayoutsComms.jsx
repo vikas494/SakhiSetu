@@ -15,8 +15,12 @@ import {
     Mic,
     MicOff,
     Radio,
+    Bot,
+    ChevronDown,
 } from 'lucide-react';
 import { useGroupSync } from '../shared/context/GroupSyncContext';
+import { apiRequest } from '../shared/api/client';
+import { INDIAN_VOICE_LANGUAGES, useVoiceIO } from '../shared/hooks/useVoiceIO';
 
 const LANGUAGES = [
     'Hindi',
@@ -38,12 +42,86 @@ const BROADCAST_TEMPLATES = {
 
 /* 1. IVR VOTING TAB */
 export function LeaderVoting() {
-    const { members, activeVote, startVote } = useGroupSync();
+    const { members, activeVote, startVote, refreshDashboard } = useGroupSync();
 
     const [orderRef, setOrderRef] = useState('');
     const [question, setQuestion] = useState('');
     const [language, setLanguage] = useState('Hindi');
     const [launchMsg, setLaunchMsg] = useState('');
+
+    // Free Simulator Drawer state
+    const [simOpen, setSimOpen] = useState(false);
+    const [simSakhiId, setSimSakhiId] = useState('');
+    const [simVoiceText, setSimVoiceText] = useState('');
+    const [simResult, setSimResult] = useState('');
+    const [simAttempt, setSimAttempt] = useState(1);
+
+    const handleSimulateMissedCall = async () => {
+        const targetId = simSakhiId || members[0]?.id;
+        if (!activeVote?.id || !targetId) {
+            setSimResult('Launch a vote and ensure at least one Sakhi is in the group.');
+            return;
+        }
+        try {
+            const res = await apiRequest(
+                `/telephony/ivr/status-callback?voteId=${encodeURIComponent(
+                    activeVote.id
+                )}&userId=${encodeURIComponent(targetId)}&attempt=${simAttempt}`,
+                {
+                    method: 'POST',
+                    body: { CallStatus: 'no-answer' },
+                }
+            );
+            setSimAttempt((a) => (a >= 3 ? 1 : a + 1));
+            setSimResult(`Simulated Missed Call (Attempt ${simAttempt}) for ${targetId} → ${res.nextStatus}`);
+            await refreshDashboard();
+        } catch (err) {
+            setSimResult(err.message || 'Missed call simulation failed.');
+        }
+    };
+
+    const handleSimulateDtmf = async (digits) => {
+        const targetId = simSakhiId || members[0]?.id;
+        if (!activeVote?.id || !targetId) {
+            setSimResult('Launch a vote and ensure at least one Sakhi is in the group.');
+            return;
+        }
+        try {
+            const res = await apiRequest(
+                `/telephony/ivr/dtmf?voteId=${encodeURIComponent(activeVote.id)}&userId=${encodeURIComponent(targetId)}`,
+                {
+                    method: 'POST',
+                    headers: { Accept: 'application/json' },
+                    body: { Digits: digits },
+                }
+            );
+            setSimResult(`Simulated Press ${digits} (${res.choice}) for ${targetId}. Status: ${res.status}`);
+            await refreshDashboard();
+        } catch (err) {
+            setSimResult(err.message || 'Simulator DTMF call failed.');
+        }
+    };
+
+    const handleSimulateVoiceTurn = async (e) => {
+        e.preventDefault();
+        const targetId = simSakhiId || members[0]?.id;
+        if (!targetId || !simVoiceText.trim()) return;
+        try {
+            const res = await apiRequest(
+                `/telephony/ivr/voice-turn?userId=${encodeURIComponent(targetId)}`,
+                {
+                    method: 'POST',
+                    headers: { Accept: 'application/json' },
+                    body: { SpeechResult: simVoiceText.trim() },
+                }
+            );
+            setSimResult(`Phone Voice Reply: "${res.reply}"`);
+            setSimVoiceText('');
+            await refreshDashboard();
+        } catch (err) {
+            setSimResult(err.message || 'Voice turn simulation failed.');
+        }
+    };
 
     const handleLaunch = (e) => {
         e.preventDefault();
@@ -255,10 +333,19 @@ export function LeaderVoting() {
                                 </tr>
                             ) : (
                                 members.map((m) => {
-                                    const memberVote = activeVote?.votesByMember?.[m.id];
-                                    const deliveryStatus = memberVote
-                                        ? 'Answered'
-                                        : m.ivrStatus || 'Auto-Retry 1/2';
+                                    const resp = activeVote?.responses?.find((r) => r.user_id === m.id);
+                                    const memberVote = resp?.choice || activeVote?.votesByMember?.[m.id];
+                                    const rawCallStatus = resp?.call_status || (memberVote ? 'answered' : 'pending');
+                                    const deliveryLabel =
+                                        rawCallStatus === 'answered'
+                                            ? 'Answered'
+                                            : rawCallStatus === 'retry_1'
+                                            ? 'Retry 1/2'
+                                            : rawCallStatus === 'retry_2'
+                                            ? 'Retry 2/2'
+                                            : rawCallStatus === 'missed_alert_digital_sakhi'
+                                            ? 'Missed → Alert Digital Sakhi'
+                                            : 'Pending';
                                     return (
                                         <tr key={m.id} className="hover:bg-[#FAF8F3]">
                                             <td className="px-4 py-3 font-semibold">
@@ -268,14 +355,14 @@ export function LeaderVoting() {
                                             <td className="px-4 py-3">
                                                 <span
                                                     className={`rounded-full px-2.5 py-0.5 text-[11px] font-bold ${
-                                                        deliveryStatus === 'Answered'
+                                                        deliveryLabel === 'Answered'
                                                             ? 'bg-emerald-50 text-[#0F8B78]'
-                                                            : deliveryStatus.startsWith('Missed')
+                                                            : deliveryLabel.startsWith('Missed')
                                                             ? 'bg-rose-50 text-[#C84B11]'
                                                             : 'bg-amber-50 text-[#C84B11]'
                                                     }`}
                                                 >
-                                                    {deliveryStatus}
+                                                    {deliveryLabel}
                                                 </span>
                                             </td>
                                             <td className="px-4 py-3 font-bold">
@@ -289,6 +376,101 @@ export function LeaderVoting() {
                     </table>
                 </div>
             </section>
+
+            {/* Collapsible Free Simulator Drawer */}
+            <section className="rounded-2xl border border-[#072B27]/12 bg-white shadow-sm">
+                <button
+                    type="button"
+                    onClick={() => setSimOpen((v) => !v)}
+                    className="flex w-full items-center justify-between px-5 py-4 text-left"
+                >
+                    <div>
+                        <h2 className="font-serif text-base font-bold text-[#072B27]">
+                            Test Keypad IVR / Voice Call (Free Simulator)
+                        </h2>
+                        <p className="text-xs text-[#072B27]/65">
+                            Exercises real /api/telephony/ivr/dtmf and /voice-turn webhooks against PostgreSQL
+                        </p>
+                    </div>
+                    <ChevronDown
+                        className={`h-5 w-5 text-[#072B27]/60 transition ${simOpen ? 'rotate-180' : ''}`}
+                    />
+                </button>
+
+                {simOpen && (
+                    <div className="space-y-4 border-t border-[#072B27]/10 p-5 text-xs">
+                        {simResult && (
+                            <div className="rounded-xl border border-[#0F8B78]/30 bg-emerald-50 px-3.5 py-2.5 font-semibold text-[#072B27]">
+                                {simResult}
+                            </div>
+                        )}
+
+                        <div className="grid gap-4 sm:grid-cols-2">
+                            <div className="space-y-2 rounded-xl bg-[#FAF8F3] p-4">
+                                <label className="block font-bold text-[#072B27]">
+                                    Select Sakhi Caller
+                                    <select
+                                        value={simSakhiId || members[0]?.id || ''}
+                                        onChange={(e) => setSimSakhiId(e.target.value)}
+                                        className="mt-1 w-full rounded-lg border border-[#072B27]/20 bg-white px-3 py-2"
+                                    >
+                                        {members.length === 0 ? (
+                                            <option value="">No Sakhis in group</option>
+                                        ) : (
+                                            members.map((m) => (
+                                                <option key={m.id} value={m.id}>
+                                                    {m.name} ({m.id})
+                                                </option>
+                                            ))
+                                        )}
+                                    </select>
+                                </label>
+
+                                <div className="flex gap-2 pt-1">
+                                    <button
+                                        type="button"
+                                        onClick={() => handleSimulateDtmf('1')}
+                                        className="flex-1 rounded-lg bg-[#0F8B78] py-2 font-bold text-white"
+                                    >
+                                        Press 1 (YES)
+                                    </button>
+                                    <button
+                                        type="button"
+                                        onClick={() => handleSimulateDtmf('2')}
+                                        className="flex-1 rounded-lg bg-[#C84B11] py-2 font-bold text-white"
+                                    >
+                                        Press 2 (NO)
+                                    </button>
+                                </div>
+                                <button
+                                    type="button"
+                                    onClick={handleSimulateMissedCall}
+                                    className="w-full rounded-lg border border-[#C84B11]/30 bg-white py-2 font-bold text-[#C84B11] hover:bg-rose-50"
+                                >
+                                    Simulate Missed Call (Retry {simAttempt <= 2 ? `${simAttempt}/2` : 'Buddy Alert'})
+                                </button>
+                            </div>
+
+                            <form onSubmit={handleSimulateVoiceTurn} className="space-y-2 rounded-xl bg-[#FAF8F3] p-4">
+                                <p className="font-bold text-[#072B27]">Simulate Spoken Phone Update</p>
+                                <input
+                                    type="text"
+                                    value={simVoiceText}
+                                    onChange={(e) => setSimVoiceText(e.target.value)}
+                                    placeholder='e.g. "Update my progress to 75%"'
+                                    className="w-full rounded-lg border border-[#072B27]/20 bg-white px-3 py-2"
+                                />
+                                <button
+                                    type="submit"
+                                    className="w-full rounded-lg bg-[#072B27] py-2 font-bold text-white"
+                                >
+                                    Send to /ivr/voice-turn
+                                </button>
+                            </form>
+                        </div>
+                    </div>
+                )}
+            </section>
         </div>
     );
 }
@@ -298,9 +480,11 @@ export function LeaderPayouts() {
     const {
         members,
         sharedWork,
+        activeOrder,
         activeVote,
         payoutBatch,
         requestPayoutVote,
+        distributePayoutBatch,
         releaseUpiEscrowPayout,
     } = useGroupSync();
 
@@ -311,6 +495,18 @@ export function LeaderPayouts() {
     const [payoutNotice, setPayoutNotice] = useState('');
 
     const paySlips = useMemo(() => {
+        if (Array.isArray(payoutBatch?.transactions) && payoutBatch.transactions.length > 0) {
+            return payoutBatch.transactions.map((tx) => ({
+                id: tx.user_id,
+                name: tx.name || tx.user_id,
+                grossCompleted: Number(tx.gross_amount) || 0,
+                sharedOut: Number(tx.shared_out_deduction) || 0,
+                sharedIn: Number(tx.shared_in_credit) || 0,
+                netPayable: Number(tx.net_payable) || 0,
+                disbursementStatus: tx.disbursement_status || 'pending',
+            }));
+        }
+
         if (members.length === 0) return [];
         const numericPool = Number(poolAmount) || 0;
         const totalPct = members.reduce((sum, m) => sum + (Number(m.percentCompleted) || 0), 0);
@@ -343,9 +539,10 @@ export function LeaderPayouts() {
                 sharedOut,
                 sharedIn,
                 netPayable,
+                disbursementStatus: 'pending',
             };
         });
-    }, [members, sharedWork, splitPolicy, poolAmount]);
+    }, [members, sharedWork, splitPolicy, poolAmount, payoutBatch]);
 
     const computedPool =
         Number(poolAmount) ||
@@ -358,10 +555,27 @@ export function LeaderPayouts() {
         setPayoutNotice('Group Payout Vote sent to App + Exotel IVR.');
     };
 
-    const handleReleaseEscrow = () => {
-        const released = releaseUpiEscrowPayout();
-        if (released) {
-            setPayoutNotice('UPI Escrow Payout released cleanly with majority approval.');
+    const handleReleaseEscrow = async () => {
+        try {
+            const released = await releaseUpiEscrowPayout();
+            if (released) {
+                setPayoutNotice('UPI Escrow Payout released cleanly with majority approval.');
+            }
+        } catch (err) {
+            setPayoutNotice(err.message || 'Failed to release payout.');
+        }
+    };
+
+    const handleDistributeToWorkers = async () => {
+        if (!payoutBatch?.id) {
+            setPayoutNotice('Calculate payout batch first.');
+            return;
+        }
+        try {
+            await distributePayoutBatch(payoutBatch.id);
+            setPayoutNotice('Payouts marked Sent to Workers. Each Sakhi can now confirm receipt.');
+        } catch (err) {
+            setPayoutNotice(err.message || 'Failed to distribute payouts.');
         }
     };
 
@@ -402,7 +616,7 @@ export function LeaderPayouts() {
             )}
 
             {/* Pool & Governance Gate Card */}
-            <div className="grid gap-4 rounded-2xl border border-[#072B27]/12 bg-white p-5 shadow-sm sm:grid-cols-3 sm:items-end">
+            <div className="grid gap-4 rounded-2xl border border-[#072B27]/12 bg-white p-5 shadow-sm sm:grid-cols-2 lg:grid-cols-4 sm:items-end">
                 <label className="block text-xs font-semibold text-[#072B27]">
                     Escrow Payout Pool (₹)
                     <input
@@ -422,6 +636,20 @@ export function LeaderPayouts() {
                 >
                     <Vote className="h-4 w-4" />
                     Request Group Payout Vote (App + IVR)
+                </button>
+
+                <button
+                    type="button"
+                    disabled={!payoutBatch?.id || activeOrder?.status !== 'distributing_payouts'}
+                    onClick={handleDistributeToWorkers}
+                    className={`inline-flex items-center justify-center gap-2 rounded-xl px-4 py-2.5 text-xs font-bold transition ${
+                        payoutBatch?.id && activeOrder?.status === 'distributing_payouts'
+                            ? 'bg-[#072B27] text-[#F5A623] hover:bg-[#0D3F39]'
+                            : 'cursor-not-allowed border border-[#072B27]/15 bg-[#FAF8F3] text-[#072B27]/45'
+                    }`}
+                >
+                    <Send className="h-4 w-4" />
+                    Distribute Payment to Workers
                 </button>
 
                 <button
@@ -467,12 +695,13 @@ export function LeaderPayouts() {
                                 <th className="px-4 py-3 font-semibold">Shared Out (−)</th>
                                 <th className="px-4 py-3 font-semibold">Shared In (+)</th>
                                 <th className="px-4 py-3 font-semibold">Net Payable</th>
+                                <th className="px-4 py-3 font-semibold">Disbursement</th>
                             </tr>
                         </thead>
                         <tbody className="divide-y divide-[#072B27]/10">
                             {paySlips.length === 0 ? (
                                 <tr>
-                                    <td colSpan={5} className="px-4 py-10 text-center text-[#072B27]/60">
+                                    <td colSpan={6} className="px-4 py-10 text-center text-[#072B27]/60">
                                         <Wallet className="mx-auto mb-2 h-8 w-8 text-[#072B27]/30" />
                                         No Sakhi pay slips available yet. Synced group members and peer shares will calculate automatically here.
                                     </td>
@@ -495,6 +724,23 @@ export function LeaderPayouts() {
                                         <td className="px-4 py-3 font-bold text-[#072B27]">
                                             ₹{row.netPayable.toLocaleString('en-IN', { maximumFractionDigits: 2 })}
                                         </td>
+                                        <td className="px-4 py-3">
+                                            <span
+                                                className={`rounded-full px-2.5 py-0.5 text-[11px] font-bold ${
+                                                    row.disbursementStatus === 'received_by_sakhi'
+                                                        ? 'bg-emerald-100 text-[#0F8B78]'
+                                                        : row.disbursementStatus === 'sent_by_leader'
+                                                        ? 'bg-amber-100 text-[#C84B11]'
+                                                        : 'bg-[#072B27]/5 text-[#072B27]/60'
+                                                }`}
+                                            >
+                                                {row.disbursementStatus === 'received_by_sakhi'
+                                                    ? 'Received by Sakhi ✓'
+                                                    : row.disbursementStatus === 'sent_by_leader'
+                                                    ? 'Sent'
+                                                    : 'Pending'}
+                                            </span>
+                                        </td>
                                     </tr>
                                 ))
                             )}
@@ -513,8 +759,16 @@ export function LeaderComms() {
         announcements,
         spokenMinutes,
         broadcastMessage,
-        addSpokenMinute,
+        refreshDashboard,
     } = useGroupSync();
+
+    const {
+        language: voiceLang,
+        setLanguage: setVoiceLang,
+        listening: micListening,
+        startListening,
+        stopListening,
+    } = useVoiceIO('hi-IN');
 
     // Broadcast state
     const [templateKey, setTemplateKey] = useState('Task Reminder');
@@ -522,11 +776,17 @@ export function LeaderComms() {
     const [selectedMemberIds, setSelectedMemberIds] = useState([]);
     const [broadcastNotice, setBroadcastNotice] = useState('');
 
+    // Lyzr AI Leader Chat & Draft Helper state
+    const [aiPrompt, setAiPrompt] = useState('');
+    const [aiReply, setAiReply] = useState('');
+    const [suggestedDraft, setSuggestedDraft] = useState('');
+    const [aiLoading, setAiLoading] = useState(false);
+
     // Spoken Meeting Minutes state
     const [discardRawAudio, setDiscardRawAudio] = useState(true);
-    const [recording, setRecording] = useState(false);
     const [transcript, setTranscript] = useState('');
     const [minutesNotice, setMinutesNotice] = useState('');
+    const [parsingMinutes, setParsingMinutes] = useState(false);
 
     const handleTemplateSelect = (key) => {
         setTemplateKey(key);
@@ -539,37 +799,88 @@ export function LeaderComms() {
         );
     };
 
-    const handleDispatchBroadcast = (e) => {
+    const handleDispatchBroadcast = async (e) => {
         e.preventDefault();
         if (!messageText.trim()) return;
-        broadcastMessage({
-            title: templateKey,
-            message: messageText,
-            channel: 'Lyzr AI SMS + Voice',
-            targetIds: selectedMemberIds,
+        try {
+            await broadcastMessage({
+                title: templateKey,
+                message: messageText,
+                channel: 'SMS + Voice',
+                targetIds: selectedMemberIds,
+            });
+            setBroadcastNotice(
+                `Broadcast queued for ${
+                    selectedMemberIds.length > 0 ? `${selectedMemberIds.length} selected Sakhis` : 'all group Sakhis'
+                }.`
+            );
+        } catch (err) {
+            setBroadcastNotice(err.message || 'Broadcast failed.');
+        }
+    };
+
+    const handleAskLeaderAI = async (e) => {
+        e.preventDefault();
+        if (!aiPrompt.trim() || aiLoading) return;
+        setAiLoading(true);
+        setAiReply('');
+        setSuggestedDraft('');
+        try {
+            const res = await apiRequest('/agents/leader/chat', {
+                method: 'POST',
+                body: { message: aiPrompt.trim(), language: voiceLang },
+            });
+            setAiReply(res.reply || '');
+            setSuggestedDraft(res.suggestedBroadcast || '');
+        } catch (err) {
+            setAiReply(err.message || 'Leader AI unavailable.');
+        } finally {
+            setAiLoading(false);
+        }
+    };
+
+    const handleUseDraftAndSend = async () => {
+        if (!suggestedDraft.trim()) return;
+        setMessageText(suggestedDraft);
+        await broadcastMessage({
+            title: 'Lyzr AI Draft Broadcast',
+            message: suggestedDraft,
+            channel: 'SMS + Voice',
+            targetIds: [],
         });
-        setBroadcastNotice(
-            `Broadcast queued for ${
-                selectedMemberIds.length > 0 ? `${selectedMemberIds.length} selected Sakhis` : 'all group Sakhis'
-            }.`
+        setBroadcastNotice('AI-drafted SMS dispatched to all group Sakhis.');
+    };
+
+    const handleToggleMinutesMic = () => {
+        if (micListening) {
+            stopListening();
+            return;
+        }
+        startListening(
+            (spokenText) => {
+                setTranscript((prev) => (prev ? `${prev} ${spokenText}` : spokenText));
+            },
+            (errMsg) => setMinutesNotice(errMsg)
         );
     };
 
-    const handleBroadcastMinutes = () => {
-        if (!transcript.trim()) return;
-        addSpokenMinute({
-            transcript,
-            discardRawAudio,
-            language: 'Hindi',
-        });
-        broadcastMessage({
-            title: 'Spoken Meeting Minutes',
-            message: `${transcript.trim()} — Press [1] Confirm / [2] Query`,
-            channel: 'SMS + Voice Call',
-        });
-        setMinutesNotice('Minutes logged & dispatched via SMS & Voice Call ([1] Confirm / [2] Query).');
-        setTranscript('');
-        setRecording(false);
+    const handleBroadcastMinutes = async () => {
+        if (!transcript.trim() || parsingMinutes) return;
+        setParsingMinutes(true);
+        setMinutesNotice('');
+        try {
+            await apiRequest('/agents/leader/parse-minutes', {
+                method: 'POST',
+                body: { transcript: transcript.trim(), language: voiceLang },
+            });
+            setMinutesNotice('Minutes structured by Lyzr AI & dispatched via SMS & Voice Call ([1] Confirm / [2] Query).');
+            setTranscript('');
+            await refreshDashboard();
+        } catch (err) {
+            setMinutesNotice(err.message || 'Failed to transcribe & broadcast minutes.');
+        } finally {
+            setParsingMinutes(false);
+        }
     };
 
     return (
@@ -700,7 +1011,7 @@ export function LeaderComms() {
                     <label className="flex cursor-pointer items-center justify-between rounded-xl border border-[#072B27]/12 bg-[#FAF8F3] px-4 py-3">
                         <span className="flex items-center gap-2 text-xs font-semibold text-[#072B27]">
                             <ShieldCheck className="h-4 w-4 text-[#0F8B78]" />
-                            Raw audio discarded after transcription
+                            Zero-Surveillance: Audio never recorded/stored
                         </span>
                         <input
                             type="checkbox"
@@ -711,22 +1022,30 @@ export function LeaderComms() {
                     </label>
 
                     {/* Mic Trigger UI */}
-                    <div className="flex items-center gap-3">
+                    <div className="flex flex-wrap items-center gap-3">
+                        <select
+                            value={voiceLang}
+                            onChange={(e) => setVoiceLang(e.target.value)}
+                            className="rounded-xl border border-[#072B27]/20 bg-[#FAF8F3] px-3 py-2 text-xs font-semibold"
+                        >
+                            {INDIAN_VOICE_LANGUAGES.map((l) => (
+                                <option key={l.code} value={l.code}>
+                                    {l.label}
+                                </option>
+                            ))}
+                        </select>
                         <button
                             type="button"
-                            onClick={() => setRecording((prev) => !prev)}
+                            onClick={handleToggleMinutesMic}
                             className={`inline-flex items-center gap-2 rounded-xl px-4 py-2.5 text-xs font-bold transition ${
-                                recording
+                                micListening
                                     ? 'animate-pulse bg-[#C84B11] text-white'
                                     : 'bg-[#072B27] text-white hover:bg-[#0D3F39]'
                             }`}
                         >
-                            {recording ? <MicOff className="h-4 w-4" /> : <Mic className="h-4 w-4 text-[#F5A623]" />}
-                            {recording ? 'Stop Recording' : 'Start Spoken Minutes'}
+                            {micListening ? <MicOff className="h-4 w-4" /> : <Mic className="h-4 w-4 text-[#F5A623]" />}
+                            {micListening ? 'Stop Mic' : 'Speak Minutes'}
                         </button>
-                        <span className="text-xs text-[#072B27]/60">
-                            {recording ? 'Listening for consented meeting summary...' : 'Tap mic or type transcript below'}
-                        </span>
                     </div>
 
                     {/* Transcript Preview Box */}
@@ -744,17 +1063,69 @@ export function LeaderComms() {
                     <button
                         type="button"
                         onClick={handleBroadcastMinutes}
-                        disabled={!transcript.trim()}
+                        disabled={!transcript.trim() || parsingMinutes}
                         className={`inline-flex w-full items-center justify-center gap-2 rounded-xl px-4 py-3 text-xs font-bold transition ${
-                            transcript.trim()
+                            transcript.trim() && !parsingMinutes
                                 ? 'bg-[#0F8B78] text-white hover:bg-[#0d7767]'
                                 : 'cursor-not-allowed border border-[#072B27]/15 bg-[#FAF8F3] text-[#072B27]/45'
                         }`}
                     >
-                        Broadcast Minutes via SMS &amp; Voice Call ([1] Confirm / [2] Query)
+                        {parsingMinutes ? 'Structuring & Broadcasting...' : 'Transcribe & Broadcast Minutes'}
                     </button>
                 </section>
             </div>
+
+            {/* Lyzr AI Assistant & Draft Helper */}
+            <section className="rounded-2xl border border-[#072B27]/12 bg-white p-6 shadow-sm space-y-4">
+                <div className="flex items-center gap-2.5">
+                    <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-[#072B27] text-[#F5A623]">
+                        <Bot className="h-4 w-4" />
+                    </div>
+                    <div>
+                        <h2 className="font-serif text-lg font-bold">Lyzr AI Assistant &amp; Draft Helper</h2>
+                        <p className="text-xs text-[#072B27]/65">
+                            Ask about group bottlenecks, order status, or draft vernacular SMS alerts
+                        </p>
+                    </div>
+                </div>
+
+                <form onSubmit={handleAskLeaderAI} className="flex gap-2">
+                    <input
+                        type="text"
+                        value={aiPrompt}
+                        onChange={(e) => setAiPrompt(e.target.value)}
+                        placeholder="e.g. Summarize today's bottlenecks or draft a Hindi reminder..."
+                        className="flex-1 rounded-xl border border-[#072B27]/20 bg-[#FAF8F3] px-4 py-2.5 text-sm outline-none focus:border-[#0F8B78] focus:bg-white"
+                    />
+                    <button
+                        type="submit"
+                        disabled={aiLoading}
+                        className="rounded-xl bg-[#072B27] px-5 py-2.5 text-xs font-bold text-white hover:bg-[#0D3F39] disabled:opacity-60"
+                    >
+                        {aiLoading ? 'Thinking...' : 'Ask Lyzr AI'}
+                    </button>
+                </form>
+
+                {aiReply && (
+                    <div className="space-y-3 rounded-xl border border-[#072B27]/12 bg-[#FAF8F3] p-4 text-xs text-[#072B27]">
+                        <p className="whitespace-pre-wrap leading-relaxed">{aiReply}</p>
+                        {suggestedDraft && (
+                            <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#072B27]/10 pt-3">
+                                <span className="font-mono text-[11px] text-[#0F8B78]">
+                                    Draft: {suggestedDraft}
+                                </span>
+                                <button
+                                    type="button"
+                                    onClick={handleUseDraftAndSend}
+                                    className="rounded-lg bg-[#E59500] px-3 py-1.5 text-xs font-bold text-[#072B27]"
+                                >
+                                    Use Draft &amp; Send SMS to All Sakhis
+                                </button>
+                            </div>
+                        )}
+                    </div>
+                )}
+            </section>
 
             {/* Dispatch & Minutes Log */}
             <section className="rounded-2xl border border-[#072B27]/12 bg-white p-5 shadow-sm">

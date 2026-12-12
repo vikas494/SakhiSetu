@@ -2,9 +2,9 @@ const crypto = require('crypto');
 const express = require('express');
 const db = require('../../config/db');
 const { authenticateToken, requireRole } = require('../../middleware/auth');
+const { uploadImage } = require('../../middleware/upload');
 const { calculatePayoutBatch, releasePayoutBatch } = require('../../ledger/ledgerService');
-const { dispatchAgentBroadcast } = require('../../agents/agentStub');
-const { launchVotingCalls, sendBulkSmsAndVoice } = require('../../telephony/ivrStub');
+const { launchVotingCalls, sendBulkSmsAndVoice } = require('../../telephony/telephonyService');
 const { emitGroupEvent } = require('../sync/syncService');
 
 const router = express.Router();
@@ -44,6 +44,51 @@ async function buildLeaderVote(client, voteRow, totalMembers) {
     };
 }
 
+async function allocateOrderToSakhis(client, gid, order) {
+    const membersRes = await client.query(
+        `SELECT sp.user_id, sp.work_duration
+         FROM sakhi_profiles sp
+         WHERE sp.gid = $1
+         ORDER BY sp.user_id ASC`,
+        [gid]
+    );
+    const members = membersRes.rows;
+    if (members.length === 0) return [];
+
+    const totalQty = Math.max(1, Number(order.quantity) || members.length);
+    const baseShare = Math.floor(totalQty / members.length);
+    let remainder = totalQty % members.length;
+    const out = [];
+
+    for (const m of members) {
+        const units = baseShare + (remainder > 0 ? 1 : 0);
+        if (remainder > 0) remainder -= 1;
+
+        await client.query(
+            `INSERT INTO sakhi_current_status (user_id, gid, current_task_id, assigned_units, completed_units, percent_completed, remaining_duration, last_update_channel, updated_at)
+             VALUES ($1, $2, $3, $4, 0, 0, $5, 'App', NOW())
+             ON CONFLICT (user_id) DO UPDATE
+             SET current_task_id = EXCLUDED.current_task_id,
+                 assigned_units = EXCLUDED.assigned_units,
+                 completed_units = 0,
+                 percent_completed = 0,
+                 remaining_duration = EXCLUDED.remaining_duration,
+                 updated_at = NOW()`,
+            [m.user_id, gid, order.order_id, units, m.work_duration]
+        );
+
+        await client.query(
+            `INSERT INTO sakhi_history (user_id, gid, task_id, task_type, time_taken, payment_status)
+             VALUES ($1, $2, $3, $4, $5, 'pending')
+             ON CONFLICT (user_id, task_id) DO NOTHING`,
+            [m.user_id, gid, order.order_id, order.task_type, m.work_duration]
+        );
+
+        out.push({ userId: m.user_id, assignedUnits: units });
+    }
+    return out;
+}
+
 // GET /api/leader/dashboard
 router.get('/dashboard', async (req, res) => {
     try {
@@ -53,7 +98,10 @@ router.get('/dashboard', async (req, res) => {
         }
 
         const groupRes = await db.query(
-            `SELECT g.gid, g.group_name, g.group_work,
+            `SELECT g.gid, g.group_name, g.group_work, g.category, g.cover_image_url,
+                    g.per_person_daily_wage, g.margin_percent, g.travel_expense,
+                    g.initial_payment_percent, g.upi_id, g.upi_qr_url,
+                    g.happiness_score, g.total_ratings,
                     u.name AS leader_name, u.phone_number AS phone, u.email_id AS email, u.address, u.pincode
              FROM shg_groups g
              JOIN users u ON u.id = g.leader_id
@@ -61,6 +109,14 @@ router.get('/dashboard', async (req, res) => {
             [gid]
         );
         const g = groupRes.rows[0];
+
+        const unavailableRes = await db.query(
+            `SELECT TO_CHAR(unavailable_date, 'YYYY-MM-DD') AS date_str, reason, order_id
+             FROM shg_unavailable_dates
+             WHERE gid = $1
+             ORDER BY unavailable_date ASC`,
+            [gid]
+        );
 
         const membersRes = await db.query(
             `SELECT u.id, u.name, u.phone_number, sp.work, sp.work_duration, sp.happiness_score,
@@ -141,6 +197,16 @@ router.get('/dashboard', async (req, res) => {
                       gid: g.gid,
                       groupName: g.group_name,
                       workGroupCanDo: g.group_work,
+                      category: g.category,
+                      coverImageUrl: g.cover_image_url,
+                      perPersonDailyWage: Number(g.per_person_daily_wage),
+                      marginPercent: Number(g.margin_percent),
+                      travelExpense: Number(g.travel_expense),
+                      initialPaymentPercent: Number(g.initial_payment_percent),
+                      upiId: g.upi_id,
+                      upiQrUrl: g.upi_qr_url,
+                      happinessScore: Number(g.happiness_score),
+                      totalRatings: g.total_ratings,
                       leaderName: g.leader_name,
                       phone: g.phone,
                       email: g.email,
@@ -148,6 +214,7 @@ router.get('/dashboard', async (req, res) => {
                       pincode: g.pincode,
                   }
                 : null,
+            unavailableDates: unavailableRes.rows,
             members: membersRes.rows.map((m) => ({
                 id: m.id,
                 name: m.name,
@@ -170,12 +237,26 @@ router.get('/dashboard', async (req, res) => {
                       title: latestOrder.title,
                       taskType: latestOrder.task_type,
                       quantity: latestOrder.quantity,
+                      bookedDates: latestOrder.booked_dates || [],
+                      workersBooked: latestOrder.workers_booked,
                       materialCost: Number(latestOrder.material_cost),
                       labourCost: Number(latestOrder.labour_cost),
                       marginPercent: Number(latestOrder.margin_percent),
                       quotePerUnit: Number(latestOrder.unit_quote),
-                      totalValue: Number((Number(latestOrder.unit_quote) * latestOrder.quantity).toFixed(2)),
+                      totalPrice: Number(latestOrder.total_price),
+                      totalValue:
+                          Number(latestOrder.total_price) ||
+                          Number((Number(latestOrder.unit_quote) * latestOrder.quantity).toFixed(2)),
+                      initialAmount: Number(latestOrder.initial_amount),
+                      remainingAmount: Number(latestOrder.remaining_amount),
+                      amountPaid: Number(latestOrder.amount_paid),
+                      initialPaymentStatus: latestOrder.initial_payment_status,
+                      initialPaymentUtr: latestOrder.initial_payment_utr,
+                      finalPaymentStatus: latestOrder.final_payment_status,
+                      finalPaymentUtr: latestOrder.final_payment_utr,
+                      deliveryStatus: latestOrder.delivery_status,
                       stage: latestOrder.status,
+                      status: latestOrder.status,
                       qcPassed: latestOrder.qc_passed,
                       qcChecklist: latestOrder.qc_checklist,
                       rawMaterialOrdered: latestOrder.raw_material_triggered,
@@ -214,6 +295,141 @@ router.get('/dashboard', async (req, res) => {
     }
 });
 
+// PATCH /api/leader/group-settings
+router.patch('/group-settings', async (req, res) => {
+    try {
+        const gid = req.user.gid;
+        const {
+            perPersonDailyWage,
+            marginPercent,
+            travelExpense,
+            initialPaymentPercent,
+            upiId,
+            category = 'service',
+        } = req.body || {};
+
+        const normalizedCategory = category === 'product' ? 'product' : 'service';
+
+        const upRes = await db.query(
+            `UPDATE shg_groups
+             SET per_person_daily_wage = COALESCE($1, per_person_daily_wage),
+                 margin_percent = COALESCE($2, margin_percent),
+                 travel_expense = COALESCE($3, travel_expense),
+                 initial_payment_percent = COALESCE($4, initial_payment_percent),
+                 upi_id = COALESCE($5, upi_id),
+                 category = $6
+             WHERE gid = $7
+             RETURNING *`,
+            [
+                perPersonDailyWage !== undefined ? Number(perPersonDailyWage) : null,
+                marginPercent !== undefined ? Number(marginPercent) : null,
+                travelExpense !== undefined ? Number(travelExpense) : null,
+                initialPaymentPercent !== undefined ? Number(initialPaymentPercent) : null,
+                upiId !== undefined ? String(upiId).trim() : null,
+                normalizedCategory,
+                gid,
+            ]
+        );
+
+        return res.json({ group: upRes.rows[0] });
+    } catch (err) {
+        console.error('[Leader Group Settings Error]', err);
+        return res.status(500).json({ error: 'Failed to update group settings.' });
+    }
+});
+
+// POST /api/leader/group-settings/upload
+router.post(
+    '/group-settings/upload',
+    (req, res, next) => {
+        uploadImage.fields([
+            { name: 'upi_qr', maxCount: 1 },
+            { name: 'cover_image', maxCount: 1 },
+        ])(req, res, (err) => {
+            if (err) return res.status(400).json({ error: err.message });
+            return next();
+        });
+    },
+    async (req, res) => {
+        try {
+            const gid = req.user.gid;
+            const qrFile = req.files?.upi_qr?.[0];
+            const coverFile = req.files?.cover_image?.[0];
+
+            if (!qrFile && !coverFile) {
+                return res.status(400).json({ error: 'Upload upi_qr or cover_image file.' });
+            }
+
+            const upRes = await db.query(
+                `UPDATE shg_groups
+                 SET upi_qr_url = COALESCE($1, upi_qr_url),
+                     cover_image_url = COALESCE($2, cover_image_url)
+                 WHERE gid = $3
+                 RETURNING upi_qr_url, cover_image_url`,
+                [
+                    qrFile ? `/uploads/${qrFile.filename}` : null,
+                    coverFile ? `/uploads/${coverFile.filename}` : null,
+                    gid,
+                ]
+            );
+
+            return res.json(upRes.rows[0]);
+        } catch (err) {
+            console.error('[Leader Media Upload Error]', err);
+            return res.status(500).json({ error: 'Failed to upload group media.' });
+        }
+    }
+);
+
+// POST /api/leader/unavailable-dates
+router.post('/unavailable-dates', async (req, res) => {
+    try {
+        const gid = req.user.gid;
+        const dateStr = String(req.body?.date || '').trim();
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) {
+            return res.status(400).json({ error: 'Valid YYYY-MM-DD date is required.' });
+        }
+
+        await db.query(
+            `INSERT INTO shg_unavailable_dates (gid, unavailable_date, reason)
+             VALUES ($1, $2::date, 'leader_blocked')
+             ON CONFLICT (gid, unavailable_date) DO NOTHING`,
+            [gid, dateStr]
+        );
+        return res.status(201).json({ date: dateStr, reason: 'leader_blocked' });
+    } catch (err) {
+        console.error('[Block Date Error]', err);
+        return res.status(500).json({ error: 'Failed to block unavailable date.' });
+    }
+});
+
+// DELETE /api/leader/unavailable-dates/:date
+router.delete('/unavailable-dates/:date', async (req, res) => {
+    try {
+        const gid = req.user.gid;
+        const dateStr = String(req.params.date || '').trim();
+        const existing = await db.query(
+            'SELECT reason FROM shg_unavailable_dates WHERE gid = $1 AND unavailable_date = $2::date',
+            [gid, dateStr]
+        );
+        if (existing.rows.length === 0) {
+            return res.status(404).json({ error: 'Date not found in unavailable list.' });
+        }
+        if (existing.rows[0].reason === 'order_booked') {
+            return res.status(403).json({ error: 'Cannot unblock a date locked by an accepted order.' });
+        }
+
+        await db.query(
+            "DELETE FROM shg_unavailable_dates WHERE gid = $1 AND unavailable_date = $2::date AND reason = 'leader_blocked'",
+            [gid, dateStr]
+        );
+        return res.json({ deleted: dateStr });
+    } catch (err) {
+        console.error('[Unblock Date Error]', err);
+        return res.status(500).json({ error: 'Failed to unblock date.' });
+    }
+});
+
 // POST /api/leader/orders
 router.post('/orders', async (req, res) => {
     try {
@@ -225,7 +441,7 @@ router.post('/orders', async (req, res) => {
             materialCost = 0,
             labourCost = 0,
             marginPercent = 20,
-            status = 'Sample Sign-Off',
+            status = 'pending_leader_review',
         } = req.body || {};
 
         const qty = Number(quantity);
@@ -237,15 +453,16 @@ router.post('/orders', async (req, res) => {
         const lab = Number(labourCost) || 0;
         const margin = Number(marginPercent) || 0;
         const unitQuote = Number(((mat + lab) * (1 + margin / 100)).toFixed(2));
+        const totalPrice = Number((unitQuote * qty).toFixed(2));
         const orderId = `ORD-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
 
         const insertRes = await db.query(
             `INSERT INTO orders (
                 order_id, gid, title, task_type, quantity,
-                material_cost, labour_cost, margin_percent, unit_quote, status
-            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+                material_cost, labour_cost, margin_percent, unit_quote, total_price, status
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
             RETURNING *`,
-            [orderId, gid, title, taskType, qty, mat, lab, margin, unitQuote, status]
+            [orderId, gid, title, taskType, qty, mat, lab, margin, unitQuote, totalPrice, status]
         );
 
         const order = insertRes.rows[0];
@@ -257,13 +474,166 @@ router.post('/orders', async (req, res) => {
     }
 });
 
+// POST /api/leader/orders/:orderId/accept
+router.post('/orders/:orderId/accept', async (req, res) => {
+    const { orderId } = req.params;
+    const gid = req.user.gid;
+
+    try {
+        const updatedOrder = await db.withTransaction(async (client) => {
+            const voteRes = await client.query(
+                `SELECT * FROM votes
+                 WHERE gid = $1 AND order_id = $2 AND vote_type = 'order_accept' AND status = 'passed'
+                 ORDER BY created_at DESC
+                 LIMIT 1`,
+                [gid, orderId]
+            );
+            if (voteRes.rows.length === 0) {
+                const err = new Error('Majority worker vote must pass before accepting the order.');
+                err.statusCode = 403;
+                throw err;
+            }
+
+            await client.query('SELECT * FROM shg_groups WHERE gid = $1 FOR UPDATE', [gid]);
+
+            const orderRes = await client.query(
+                'SELECT * FROM orders WHERE order_id = $1 AND gid = $2 FOR UPDATE',
+                [orderId, gid]
+            );
+            if (orderRes.rows.length === 0) {
+                const err = new Error('Order not found.');
+                err.statusCode = 404;
+                throw err;
+            }
+            const order = orderRes.rows[0];
+            const bookedDates = Array.isArray(order.booked_dates) ? order.booked_dates : [];
+
+            if (bookedDates.length > 0) {
+                const conflictRes = await client.query(
+                    `SELECT TO_CHAR(unavailable_date, 'YYYY-MM-DD') AS d
+                     FROM shg_unavailable_dates
+                     WHERE gid = $1 AND unavailable_date = ANY($2::date[])`,
+                    [gid, bookedDates]
+                );
+                if (conflictRes.rows.length > 0) {
+                    const err = new Error(
+                        `Cannot accept order; date conflict on ${conflictRes.rows.map((r) => r.d).join(', ')}`
+                    );
+                    err.statusCode = 409;
+                    throw err;
+                }
+
+                for (const d of bookedDates) {
+                    await client.query(
+                        `INSERT INTO shg_unavailable_dates (gid, unavailable_date, reason, order_id)
+                         VALUES ($1, $2::date, 'order_booked', $3)`,
+                        [gid, d, orderId]
+                    );
+                }
+            }
+
+            const upRes = await client.query(
+                `UPDATE orders
+                 SET status = 'awaiting_initial_payment',
+                     initial_payment_status = 'pending',
+                     updated_at = NOW()
+                 WHERE order_id = $1
+                 RETURNING *`,
+                [orderId]
+            );
+            return upRes.rows[0];
+        });
+
+        emitGroupEvent(gid, 'ORDER_ACCEPTED_PAYMENT_UNLOCKED', updatedOrder);
+        return res.json({ order: updatedOrder });
+    } catch (err) {
+        if (err.statusCode) {
+            return res.status(err.statusCode).json({ error: err.message });
+        }
+        console.error('[Accept Order Error]', err);
+        return res.status(500).json({ error: 'Failed to accept order.' });
+    }
+});
+
+// POST /api/leader/orders/:orderId/confirm-payment
+router.post('/orders/:orderId/confirm-payment', async (req, res) => {
+    const { orderId } = req.params;
+    const gid = req.user.gid;
+    const stage = String(req.body?.stage || '').toLowerCase();
+
+    if (stage !== 'initial' && stage !== 'final') {
+        return res.status(400).json({ error: "stage must be 'initial' or 'final'." });
+    }
+
+    try {
+        const result = await db.withTransaction(async (client) => {
+            const orderRes = await client.query(
+                'SELECT * FROM orders WHERE order_id = $1 AND gid = $2 FOR UPDATE',
+                [orderId, gid]
+            );
+            if (orderRes.rows.length === 0) {
+                const err = new Error('Order not found.');
+                err.statusCode = 404;
+                throw err;
+            }
+            const order = orderRes.rows[0];
+
+            if (stage === 'initial') {
+                const initialAmt = Number(order.initial_amount) || 0;
+                const totalPrice = Number(order.total_price) || 0;
+                const remaining = Math.max(0, Number((totalPrice - initialAmt).toFixed(2)));
+
+                const upRes = await client.query(
+                    `UPDATE orders
+                     SET initial_payment_status = 'verified',
+                         amount_paid = $1,
+                         remaining_amount = $2,
+                         status = 'in_production',
+                         delivery_status = 'scheduled',
+                         updated_at = NOW()
+                     WHERE order_id = $3
+                     RETURNING *`,
+                    [initialAmt, remaining, orderId]
+                );
+
+                const allocations = await allocateOrderToSakhis(client, gid, upRes.rows[0]);
+                return { order: upRes.rows[0], allocations };
+            }
+
+            const totalPrice = Number(order.total_price) || 0;
+            const upRes = await client.query(
+                `UPDATE orders
+                 SET final_payment_status = 'verified',
+                     amount_paid = $1,
+                     remaining_amount = 0,
+                     status = 'distributing_payouts',
+                     updated_at = NOW()
+                 WHERE order_id = $2
+                 RETURNING *`,
+                [totalPrice, orderId]
+            );
+            return { order: upRes.rows[0], allocations: [] };
+        });
+
+        emitGroupEvent(gid, 'ORDER_UPDATED', result.order);
+        emitGroupEvent(gid, 'PROGRESS_UPDATED', { orderId, allocations: result.allocations });
+        return res.json(result);
+    } catch (err) {
+        if (err.statusCode) {
+            return res.status(err.statusCode).json({ error: err.message });
+        }
+        console.error('[Confirm Payment Error]', err);
+        return res.status(500).json({ error: 'Failed to confirm payment.' });
+    }
+});
+
 // PATCH /api/leader/orders/:orderId/status
 router.patch('/orders/:orderId/status', async (req, res) => {
     try {
         const { orderId } = req.params;
-        const { status } = req.body || {};
-        if (!status) {
-            return res.status(400).json({ error: 'status is required.' });
+        const { status, deliveryStatus } = req.body || {};
+        if (!status && !deliveryStatus) {
+            return res.status(400).json({ error: 'status or deliveryStatus is required.' });
         }
 
         const orderRes = await db.query('SELECT * FROM orders WHERE order_id = $1 AND gid = $2', [
@@ -280,9 +650,16 @@ router.patch('/orders/:orderId/status', async (req, res) => {
             });
         }
 
+        const unlockFinal = status === 'awaiting_final_payment';
         const updatedRes = await db.query(
-            'UPDATE orders SET status = $1, updated_at = NOW() WHERE order_id = $2 RETURNING *',
-            [status, orderId]
+            `UPDATE orders
+             SET status = COALESCE($1, status),
+                 delivery_status = COALESCE($2, delivery_status),
+                 final_payment_status = CASE WHEN $3 THEN 'pending' ELSE final_payment_status END,
+                 updated_at = NOW()
+             WHERE order_id = $4
+             RETURNING *`,
+            [status || null, deliveryStatus || null, unlockFinal, orderId]
         );
         emitGroupEvent(req.user.gid, 'ORDER_UPDATED', updatedRes.rows[0]);
         return res.json({ order: updatedRes.rows[0] });
@@ -308,53 +685,12 @@ router.post('/orders/:orderId/allocate', async (req, res) => {
                 err.statusCode = 404;
                 throw err;
             }
-            const order = orderRes.rows[0];
-
-            const membersRes = await client.query(
-                `SELECT sp.user_id, sp.work_duration
-                 FROM sakhi_profiles sp
-                 WHERE sp.gid = $1
-                 ORDER BY sp.user_id ASC`,
-                [gid]
-            );
-            const members = membersRes.rows;
-            if (members.length === 0) {
+            const out = await allocateOrderToSakhis(client, gid, orderRes.rows[0]);
+            if (out.length === 0) {
                 const err = new Error('No Sakhis in this group to allocate units to.');
                 err.statusCode = 400;
                 throw err;
             }
-
-            const baseShare = Math.floor(order.quantity / members.length);
-            let remainder = order.quantity % members.length;
-            const out = [];
-
-            for (const m of members) {
-                const units = baseShare + (remainder > 0 ? 1 : 0);
-                if (remainder > 0) remainder -= 1;
-
-                await client.query(
-                    `INSERT INTO sakhi_current_status (user_id, gid, current_task_id, assigned_units, completed_units, percent_completed, remaining_duration, last_update_channel, updated_at)
-                     VALUES ($1, $2, $3, $4, 0, 0, $5, 'App', NOW())
-                     ON CONFLICT (user_id) DO UPDATE
-                     SET current_task_id = EXCLUDED.current_task_id,
-                         assigned_units = EXCLUDED.assigned_units,
-                         completed_units = 0,
-                         percent_completed = 0,
-                         remaining_duration = EXCLUDED.remaining_duration,
-                         updated_at = NOW()`,
-                    [m.user_id, gid, orderId, units, m.work_duration]
-                );
-
-                await client.query(
-                    `INSERT INTO sakhi_history (user_id, gid, task_id, task_type, time_taken, payment_status)
-                     VALUES ($1, $2, $3, $4, $5, 'pending')
-                     ON CONFLICT (user_id, task_id) DO NOTHING`,
-                    [m.user_id, gid, orderId, order.task_type, m.work_duration]
-                );
-
-                out.push({ userId: m.user_id, assignedUnits: units });
-            }
-
             return out;
         });
 
@@ -379,6 +715,7 @@ router.patch('/orders/:orderId/qc', async (req, res) => {
             `UPDATE orders
              SET qc_checklist = $1::jsonb,
                  qc_passed = $2,
+                 delivery_status = CASE WHEN $2 THEN 'quality_checked' ELSE delivery_status END,
                  updated_at = NOW()
              WHERE order_id = $3 AND gid = $4
              RETURNING *`,
@@ -416,7 +753,7 @@ router.post('/orders/:orderId/trigger-materials', async (req, res) => {
 
         const updatedRes = await db.query(
             `UPDATE orders
-             SET raw_material_triggered = TRUE, status = 'Material Dispatched', updated_at = NOW()
+             SET raw_material_triggered = TRUE, updated_at = NOW()
              WHERE order_id = $1 AND gid = $2
              RETURNING *`,
             [orderId, gid]
@@ -458,6 +795,13 @@ router.post('/votes', async (req, res) => {
                  RETURNING *`,
                 [voteId, gid, orderId || null, normalizedType, String(question).trim(), language, req.user.id]
             );
+            if (orderId && normalizedType === 'order_accept') {
+                await client.query(
+                    `UPDATE orders SET status = 'voting_in_progress', updated_at = NOW()
+                     WHERE order_id = $1 AND gid = $2 AND status = 'pending_leader_review'`,
+                    [orderId, gid]
+                );
+            }
             return inserted.rows[0];
         });
 
@@ -466,7 +810,7 @@ router.post('/votes', async (req, res) => {
             [gid]
         );
 
-        const ivrStubResponse = await ivrStubSafeLaunch({
+        const ivrStubResponse = await launchVotingCalls({
             gid,
             voteId,
             question: voteRow.question,
@@ -483,10 +827,6 @@ router.post('/votes', async (req, res) => {
         return res.status(500).json({ error: 'Failed to launch voting campaign.' });
     }
 });
-
-async function ivrStubSafeLaunch(params) {
-    return launchVotingCalls(params);
-}
 
 // POST /api/leader/payouts/calculate
 router.post('/payouts/calculate', async (req, res) => {
@@ -509,6 +849,64 @@ router.post('/payouts/calculate', async (req, res) => {
         }
         console.error('[Calculate Payout Error]', err);
         return res.status(500).json({ error: 'Failed to calculate payout batch.' });
+    }
+});
+
+// POST /api/leader/payouts/:batchId/distribute
+router.post('/payouts/:batchId/distribute', async (req, res) => {
+    const { batchId } = req.params;
+    const gid = req.user.gid;
+
+    try {
+        const result = await db.withTransaction(async (client) => {
+            const batchRes = await client.query(
+                'SELECT * FROM payout_batches WHERE batch_id = $1 AND gid = $2 FOR UPDATE',
+                [batchId, gid]
+            );
+            if (batchRes.rows.length === 0) {
+                const err = new Error('Payout batch not found.');
+                err.statusCode = 404;
+                throw err;
+            }
+            const batch = batchRes.rows[0];
+
+            if (batch.order_id) {
+                const ordRes = await client.query(
+                    'SELECT status FROM orders WHERE order_id = $1',
+                    [batch.order_id]
+                );
+                if (ordRes.rows[0]?.status !== 'distributing_payouts') {
+                    const err = new Error(
+                        'Final buyer payment must be verified (status = distributing_payouts) before distributing worker payouts.'
+                    );
+                    err.statusCode = 403;
+                    throw err;
+                }
+            }
+
+            const txRes = await client.query(
+                `UPDATE ledger_transactions
+                 SET disbursement_status = CASE
+                         WHEN disbursement_status = 'pending' THEN 'sent_by_leader'
+                         ELSE disbursement_status
+                     END,
+                     sent_at = COALESCE(sent_at, NOW())
+                 WHERE batch_id = $1
+                 RETURNING *`,
+                [batchId]
+            );
+
+            return { batch, transactions: txRes.rows };
+        });
+
+        emitGroupEvent(gid, 'PAYOUT_SENT', result);
+        return res.json(result);
+    } catch (err) {
+        if (err.statusCode) {
+            return res.status(err.statusCode).json({ error: err.message });
+        }
+        console.error('[Distribute Payout Error]', err);
+        return res.status(500).json({ error: 'Failed to distribute payouts.' });
     }
 });
 
@@ -546,13 +944,12 @@ router.post('/comms/broadcast', async (req, res) => {
             [gid, title, String(message).trim(), channel, JSON.stringify(targetIds), req.user.id]
         );
 
-        const agentStatus = await dispatchAgentBroadcast({ gid, title, message, targetIds });
         const ivrStatus = await sendBulkSmsAndVoice({ gid, message, channel, recipients: targetIds });
 
         const broadcast = insertRes.rows[0];
         emitGroupEvent(gid, 'BROADCAST_SENT', broadcast);
 
-        return res.status(201).json({ broadcast, agentStatus, ivrStatus });
+        return res.status(201).json({ broadcast, ivrStatus });
     } catch (err) {
         console.error('[Broadcast Error]', err);
         return res.status(500).json({ error: 'Failed to dispatch broadcast.' });
@@ -590,7 +987,7 @@ router.get('/exports/ledger.csv', async (req, res) => {
             `SELECT o.order_id, o.title, o.status AS order_status, o.unit_quote,
                     u.id AS sakhi_id, u.name AS sakhi_name,
                     scs.assigned_units, scs.completed_units, scs.percent_completed, scs.last_update_channel,
-                    COALESCE(lt.net_payable, 0) AS net_payable, COALESCE(lt.status, 'pending') AS payout_status
+                    COALESCE(lt.net_payable, 0) AS net_payable, COALESCE(lt.disbursement_status, 'pending') AS payout_status
              FROM sakhi_profiles sp
              JOIN users u ON u.id = sp.user_id
              LEFT JOIN sakhi_current_status scs ON scs.user_id = u.id
