@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import { useState } from 'react';
 import { useParams, useNavigate, Link } from 'react-router-dom';
 import {
     ArrowLeft,
@@ -11,8 +11,10 @@ import {
     CheckCircle2,
     AlertCircle,
     Sparkles,
+    Copy,
 } from 'lucide-react';
 import Navbar from '../components/Navbar';
+import { apiRequest } from '../api/client';
 
 const ROLE_CONFIG = {
     sakhi: {
@@ -90,6 +92,9 @@ export default function RegisterPage() {
     const [googleSheetUrl, setGoogleSheetUrl] = useState('');
     const [error, setError] = useState('');
     const [submittedMsg, setSubmittedMsg] = useState('');
+    const [submitting, setSubmitting] = useState(false);
+    const [createdAccount, setCreatedAccount] = useState(null);
+    const [copiedField, setCopiedField] = useState('');
 
     if (!config) {
         return (
@@ -131,10 +136,21 @@ export default function RegisterPage() {
         setExcelFile(file);
     };
 
-    const handleSubmit = (e) => {
+    const handleCopy = async (label, value) => {
+        try {
+            await navigator.clipboard.writeText(value);
+            setCopiedField(label);
+            setTimeout(() => setCopiedField(''), 2000);
+        } catch {
+            // Clipboard unavailable
+        }
+    };
+
+    const handleSubmit = async (e) => {
         e.preventDefault();
         setError('');
         setSubmittedMsg('');
+        setCreatedAccount(null);
 
         // Validate phone number (10 digits) and pincode (6 digits)
         if (!/^\d{10}$/.test((formData.phoneNumber || '').trim())) {
@@ -160,10 +176,34 @@ export default function RegisterPage() {
             }
         }
 
-        // Ready for Backend API integration (no dummy data created)
-        setSubmittedMsg(
-            `${config.title} form validated cleanly. Backend registration & database persistence will be wired in the next phase.`
-        );
+        setSubmitting(true);
+        try {
+            let body;
+            if (role === 'seller' && materialsMode === 'excel' && excelFile) {
+                const fd = new FormData();
+                Object.entries(formData).forEach(([k, v]) => fd.append(k, v));
+                fd.append('materialsFile', excelFile);
+                body = fd;
+            } else {
+                body = {
+                    ...formData,
+                    ...(config.hasMaterialsSheet && materialsMode === 'gsheet'
+                        ? { googleSheetUrl: googleSheetUrl.trim() }
+                        : {}),
+                };
+            }
+
+            const result = await apiRequest(`/auth/register/${role}`, {
+                method: 'POST',
+                body,
+            });
+            setCreatedAccount(result);
+            setSubmittedMsg(`${config.title} completed! Save your generated ID below to sign in.`);
+        } catch (err) {
+            setError(err.message || 'Registration failed.');
+        } finally {
+            setSubmitting(false);
+        }
     };
 
     return (
@@ -315,17 +355,74 @@ export default function RegisterPage() {
                         )}
 
                         {submittedMsg && (
-                            <div className="flex items-start gap-2 rounded-xl border border-emerald-300 bg-emerald-50 px-4 py-3 text-xs font-medium text-emerald-900">
-                                <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-[#0F8B78]" />
-                                <span>{submittedMsg}</span>
+                            <div className="space-y-3 rounded-xl border border-emerald-300 bg-emerald-50 p-4 text-xs font-medium text-emerald-900">
+                                <div className="flex items-start gap-2">
+                                    <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-[#0F8B78]" />
+                                    <span>{submittedMsg}</span>
+                                </div>
+
+                                {createdAccount && (
+                                    <div className="space-y-2 rounded-xl border border-[#0F8B78]/25 bg-white p-3.5">
+                                        <div className="flex items-center justify-between gap-2">
+                                            <div>
+                                                <span className="text-[10px] font-bold uppercase tracking-wider text-[#072B27]/60">
+                                                    Your Login ID
+                                                </span>
+                                                <p className="font-mono text-base font-bold text-[#072B27]">
+                                                    {createdAccount.userId}
+                                                </p>
+                                            </div>
+                                            <button
+                                                type="button"
+                                                onClick={() => handleCopy('userId', createdAccount.userId)}
+                                                className="inline-flex items-center gap-1 rounded-lg border border-[#072B27]/20 px-2.5 py-1.5 text-[11px] font-bold text-[#072B27] hover:bg-[#FAF8F3]"
+                                            >
+                                                <Copy className="h-3.5 w-3.5" />
+                                                {copiedField === 'userId' ? 'Copied' : 'Copy'}
+                                            </button>
+                                        </div>
+
+                                        {createdAccount.gid && (
+                                            <div className="flex items-center justify-between gap-2 border-t border-[#072B27]/10 pt-2">
+                                                <div>
+                                                    <span className="text-[10px] font-bold uppercase tracking-wider text-[#C84B11]">
+                                                        Group ID (Share with Sakhis)
+                                                    </span>
+                                                    <p className="font-mono text-base font-bold text-[#072B27]">
+                                                        {createdAccount.gid}
+                                                    </p>
+                                                </div>
+                                                <button
+                                                    type="button"
+                                                    onClick={() => handleCopy('gid', createdAccount.gid)}
+                                                    className="inline-flex items-center gap-1 rounded-lg border border-[#072B27]/20 px-2.5 py-1.5 text-[11px] font-bold text-[#072B27] hover:bg-[#FAF8F3]"
+                                                >
+                                                    <Copy className="h-3.5 w-3.5" />
+                                                    {copiedField === 'gid' ? 'Copied' : 'Copy'}
+                                                </button>
+                                            </div>
+                                        )}
+
+                                        <button
+                                            type="button"
+                                            onClick={() => navigate(`/auth?role=${role}`)}
+                                            className="mt-2 w-full rounded-xl bg-[#072B27] py-2.5 text-xs font-bold text-white transition hover:bg-[#0D3F39]"
+                                        >
+                                            Proceed to Sign In
+                                        </button>
+                                    </div>
+                                )}
                             </div>
                         )}
 
                         <button
                             type="submit"
-                            className="w-full rounded-xl bg-[#E59500] py-3.5 text-sm font-bold text-[#072B27] shadow-md transition hover:bg-[#f5a623]"
+                            disabled={submitting}
+                            className="w-full rounded-xl bg-[#E59500] py-3.5 text-sm font-bold text-[#072B27] shadow-md transition hover:bg-[#f5a623] disabled:opacity-60"
                         >
-                            Register as {role.charAt(0).toUpperCase() + role.slice(1)}
+                            {submitting
+                                ? 'Registering...'
+                                : `Register as ${role.charAt(0).toUpperCase() + role.slice(1)}`}
                         </button>
 
                         <p className="text-center text-xs text-[#072B27]/70">

@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import { useState } from 'react';
 import { NavLink, Outlet, useNavigate } from 'react-router-dom';
 import {
     Menu,
@@ -107,19 +107,16 @@ export default function SakhiLayout() {
                                     <ChevronRight className="h-4 w-4 text-emerald-200/50" />
                                 </button>
 
-                                {/* 2. Group (Action held as requested) */}
+                                {/* 2. Group */}
                                 <button
                                     type="button"
-                                    onClick={(e) => e.preventDefault()}
-                                    aria-disabled="true"
-                                    className="flex w-full cursor-not-allowed items-center justify-between rounded-xl px-3.5 py-3 text-sm font-medium text-emerald-100/50"
+                                    onClick={() => goTo('/sakhi/group')}
+                                    className="flex w-full items-center justify-between rounded-xl px-3.5 py-3 text-sm font-medium text-emerald-50 transition hover:bg-white/10"
                                 >
                                     <span className="flex items-center gap-3">
-                                        <Users className="h-4 w-4 text-emerald-300/40" /> Group
+                                        <Users className="h-4 w-4 text-[#F5A623]" /> Group
                                     </span>
-                                    <span className="rounded-full border border-white/15 px-2 py-0.5 text-[10px] uppercase tracking-wider text-emerald-200/60">
-                                        Soon
-                                    </span>
+                                    <ChevronRight className="h-4 w-4 text-emerald-200/50" />
                                 </button>
 
                                 {/* 3. Shared Work */}

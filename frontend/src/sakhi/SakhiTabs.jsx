@@ -1,4 +1,5 @@
-import React, { useState } from 'react';
+import { useState } from 'react';
+import { useGroupSync } from '../shared/context/GroupSyncContext';
 import {
     Vote,
     ClipboardList,
@@ -16,9 +17,9 @@ import {
 
 /* 1. HOME TAB — Present Task Going On + Active Group Leader Voting */
 export function SakhiHome() {
-    // Populated from backend API (Current Status + Active Leader Vote); no dummy data
-    const [currentStatus] = useState(null);
-    const [activeVote] = useState(null);
+    // Synced live from GroupSyncContext (Current Status + Active Leader Vote); no dummy data
+    const { personalData, currentStatus, activeVote, castSakhiVote } = useGroupSync();
+    const myVote = personalData?.id ? activeVote?.votesByMember?.[personalData.id] : null;
 
     return (
         <div className="space-y-6">
@@ -52,21 +53,41 @@ export function SakhiHome() {
 
                 {activeVote ? (
                     <div className="mt-4 space-y-4 rounded-xl bg-[#FAF8F3] p-4">
-                        <p className="text-sm font-semibold">{activeVote.title}</p>
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                            <p className="text-sm font-semibold">{activeVote.title}</p>
+                            <span className="text-[11px] font-bold text-[#0F8B78]">
+                                {activeVote.yesCount || 0} YES • {activeVote.noCount || 0} NO
+                            </span>
+                        </div>
                         <div className="flex gap-3">
                             <button
                                 type="button"
-                                className="inline-flex flex-1 items-center justify-center gap-2 rounded-xl bg-[#0F8B78] py-2.5 text-xs font-bold text-white"
+                                onClick={() => castSakhiVote({ vote: 'YES' })}
+                                className={`inline-flex flex-1 items-center justify-center gap-2 rounded-xl py-2.5 text-xs font-bold transition ${
+                                    myVote === 'YES'
+                                        ? 'bg-[#072B27] text-[#F5A623] ring-2 ring-[#E59500]'
+                                        : 'bg-[#0F8B78] text-white hover:bg-[#0d7767]'
+                                }`}
                             >
                                 <CheckCircle2 className="h-4 w-4" /> Vote YES (Press 1)
                             </button>
                             <button
                                 type="button"
-                                className="inline-flex flex-1 items-center justify-center gap-2 rounded-xl border border-rose-300 bg-rose-50 py-2.5 text-xs font-bold text-rose-700"
+                                onClick={() => castSakhiVote({ vote: 'NO' })}
+                                className={`inline-flex flex-1 items-center justify-center gap-2 rounded-xl border py-2.5 text-xs font-bold transition ${
+                                    myVote === 'NO'
+                                        ? 'border-[#C84B11] bg-[#C84B11] text-white'
+                                        : 'border-rose-300 bg-rose-50 text-rose-700 hover:bg-rose-100'
+                                }`}
                             >
                                 <XCircle className="h-4 w-4" /> Vote NO (Press 2)
                             </button>
                         </div>
+                        {myVote && (
+                            <p className="text-[11px] font-semibold text-[#0F8B78]">
+                                Your vote ({myVote}) has been synced live with your Group Leader.
+                            </p>
+                        )}
                     </div>
                 ) : (
                     <div className="mt-4 flex items-center gap-3 rounded-xl border border-dashed border-[#072B27]/20 bg-[#FAF8F3] p-4 text-xs text-[#072B27]/65">
@@ -139,7 +160,48 @@ export function SakhiHome() {
 
 /* 2. CURRENT ORDER TAB — Full Order Details & Live Status */
 export function SakhiCurrentOrder() {
-    const [currentOrder] = useState(null);
+    const { currentStatus: currentOrder, peers, updateMemberProgress, recordPeerShare } =
+        useGroupSync();
+    const [progressPct, setProgressPct] = useState('');
+    const [remainingText, setRemainingText] = useState('');
+    const [shareToId, setShareToId] = useState('');
+    const [shareUnits, setShareUnits] = useState('');
+    const [shareValue, setShareValue] = useState('');
+    const [actionMsg, setActionMsg] = useState('');
+
+    const handleProgressSubmit = async (e) => {
+        e.preventDefault();
+        setActionMsg('');
+        try {
+            await updateMemberProgress({
+                percentCompleted: Number(progressPct) || 0,
+                remainingDuration: remainingText || currentOrder?.remainingDuration,
+                lastUpdateChannel: 'App',
+            });
+            setActionMsg('Progress synced live with your SHG Leader.');
+        } catch (err) {
+            setActionMsg(err.message || 'Failed to update progress.');
+        }
+    };
+
+    const handleShareSubmit = async (e) => {
+        e.preventDefault();
+        if (!shareToId || !currentOrder?.currentTaskId) return;
+        setActionMsg('');
+        try {
+            await recordPeerShare({
+                toId: shareToId,
+                sharedTaskId: currentOrder.currentTaskId,
+                amountOfWorkShared: Number(shareUnits) || 0,
+                moneyValueOfShare: Number(shareValue) || 0,
+            });
+            setShareUnits('');
+            setShareValue('');
+            setActionMsg('Peer work-share committed atomically to ACID ledger.');
+        } catch (err) {
+            setActionMsg(err.message || 'Failed to share work.');
+        }
+    };
 
     return (
         <div className="space-y-6">
@@ -181,6 +243,84 @@ export function SakhiCurrentOrder() {
                             </p>
                         </div>
                     </div>
+
+                    {actionMsg && (
+                        <div className="rounded-xl border border-[#0F8B78]/30 bg-emerald-50 px-4 py-2.5 text-xs font-semibold text-[#072B27]">
+                            {actionMsg}
+                        </div>
+                    )}
+
+                    <div className="grid gap-4 border-t border-[#072B27]/10 pt-4 sm:grid-cols-2">
+                        <form onSubmit={handleProgressSubmit} className="space-y-2.5 rounded-xl bg-[#FAF8F3] p-4">
+                            <p className="text-xs font-bold uppercase tracking-wider text-[#072B27]">
+                                Update Progress
+                            </p>
+                            <input
+                                type="number"
+                                min="0"
+                                max="100"
+                                value={progressPct}
+                                onChange={(e) => setProgressPct(e.target.value)}
+                                placeholder="Percent completed (0-100)"
+                                className="w-full rounded-lg border border-[#072B27]/20 bg-white px-3 py-2 text-xs"
+                            />
+                            <input
+                                type="text"
+                                value={remainingText}
+                                onChange={(e) => setRemainingText(e.target.value)}
+                                placeholder="Remaining duration (e.g. 2 days)"
+                                className="w-full rounded-lg border border-[#072B27]/20 bg-white px-3 py-2 text-xs"
+                            />
+                            <button
+                                type="submit"
+                                className="w-full rounded-lg bg-[#072B27] py-2 text-xs font-bold text-white"
+                            >
+                                Save Progress
+                            </button>
+                        </form>
+
+                        <form onSubmit={handleShareSubmit} className="space-y-2.5 rounded-xl bg-[#FAF8F3] p-4">
+                            <p className="text-xs font-bold uppercase tracking-wider text-[#C84B11]">
+                                Peer Work-Share
+                            </p>
+                            <select
+                                value={shareToId}
+                                onChange={(e) => setShareToId(e.target.value)}
+                                className="w-full rounded-lg border border-[#072B27]/20 bg-white px-3 py-2 text-xs"
+                            >
+                                <option value="">Select peer Sakhi...</option>
+                                {peers.map((p) => (
+                                    <option key={p.id} value={p.id}>
+                                        {p.name} ({p.id})
+                                    </option>
+                                ))}
+                            </select>
+                            <div className="grid grid-cols-2 gap-2">
+                                <input
+                                    type="number"
+                                    min="1"
+                                    value={shareUnits}
+                                    onChange={(e) => setShareUnits(e.target.value)}
+                                    placeholder="Units"
+                                    className="w-full rounded-lg border border-[#072B27]/20 bg-white px-3 py-2 text-xs"
+                                />
+                                <input
+                                    type="number"
+                                    min="0"
+                                    value={shareValue}
+                                    onChange={(e) => setShareValue(e.target.value)}
+                                    placeholder="Value (₹)"
+                                    className="w-full rounded-lg border border-[#072B27]/20 bg-white px-3 py-2 text-xs"
+                                />
+                            </div>
+                            <button
+                                type="submit"
+                                className="w-full rounded-lg bg-[#E59500] py-2 text-xs font-bold text-[#072B27]"
+                            >
+                                Share Work Atomically
+                            </button>
+                        </form>
+                    </div>
                 </div>
             ) : (
                 <div className="rounded-2xl border border-dashed border-[#072B27]/20 bg-white p-10 text-center">
@@ -198,7 +338,7 @@ export function SakhiCurrentOrder() {
 
 /* 3. ORDER HISTORY TAB — Exact Columns from History Table */
 export function SakhiOrderHistory() {
-    const [history] = useState([]);
+    const { history } = useGroupSync();
 
     return (
         <div className="space-y-6">

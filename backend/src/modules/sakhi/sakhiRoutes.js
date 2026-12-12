@@ -1,0 +1,342 @@
+const express = require('express');
+const db = require('../../config/db');
+const { authenticateToken, requireRole } = require('../../middleware/auth');
+const { transferWorkShare } = require('../../ledger/ledgerService');
+const { emitGroupEvent } = require('../sync/syncService');
+
+const router = express.Router();
+
+router.use(authenticateToken, requireRole('sakhi'));
+
+async function buildVotePayload(client, voteRow, totalMembers) {
+    if (!voteRow) return null;
+    const respRes = await client.query(
+        'SELECT user_id, choice, channel, call_status, voted_at FROM vote_responses WHERE vote_id = $1',
+        [voteRow.vote_id]
+    );
+    const votesByMember = {};
+    let yesCount = 0;
+    let noCount = 0;
+    for (const r of respRes.rows) {
+        votesByMember[r.user_id] = r.choice;
+        if (r.choice === 'YES') yesCount += 1;
+        if (r.choice === 'NO') noCount += 1;
+    }
+    const pendingCount = Math.max(0, totalMembers - yesCount - noCount);
+    return {
+        id: voteRow.vote_id,
+        orderRef: voteRow.order_id || '',
+        voteType: voteRow.vote_type,
+        title: voteRow.question,
+        question: voteRow.question,
+        language: voteRow.language,
+        status: voteRow.status,
+        majorityReached: voteRow.status === 'passed',
+        yesCount,
+        noCount,
+        pendingCount,
+        totalMembers,
+        votesByMember,
+        createdAt: voteRow.created_at,
+    };
+}
+
+// GET /api/sakhi/dashboard
+router.get('/dashboard', async (req, res) => {
+    try {
+        const userId = req.user.id;
+        const gid = req.user.gid;
+
+        const profileRes = await db.query(
+            `SELECT u.id, u.name, u.phone_number, sp.gid, sp.work, sp.work_duration, sp.happiness_score
+             FROM users u
+             JOIN sakhi_profiles sp ON sp.user_id = u.id
+             WHERE u.id = $1`,
+            [userId]
+        );
+        if (profileRes.rows.length === 0) {
+            return res.status(404).json({ error: 'Sakhi profile not found.' });
+        }
+        const p = profileRes.rows[0];
+
+        const groupRes = await db.query(
+            `SELECT g.gid, g.group_name, g.group_work,
+                    u.name AS leader_name, u.phone_number AS phone, u.email_id AS email, u.address, u.pincode
+             FROM shg_groups g
+             JOIN users u ON u.id = g.leader_id
+             WHERE g.gid = $1`,
+            [gid]
+        );
+        const g = groupRes.rows[0];
+
+        const membersCountRes = await db.query(
+            'SELECT COUNT(*)::int AS cnt FROM sakhi_profiles WHERE gid = $1',
+            [gid]
+        );
+        const totalMembers = membersCountRes.rows[0]?.cnt || 0;
+
+        const peersRes = await db.query(
+            `SELECT u.id, u.name
+             FROM sakhi_profiles sp
+             JOIN users u ON u.id = sp.user_id
+             WHERE sp.gid = $1 AND u.id <> $2
+             ORDER BY u.name ASC`,
+            [gid, userId]
+        );
+
+        const statusRes = await db.query(
+            `SELECT scs.*, u.name
+             FROM sakhi_current_status scs
+             JOIN users u ON u.id = scs.user_id
+             WHERE scs.user_id = $1`,
+            [userId]
+        );
+        const scs = statusRes.rows[0];
+
+        const voteRes = await db.query(
+            `SELECT * FROM votes
+             WHERE gid = $1 AND status IN ('active', 'passed')
+             ORDER BY created_at DESC
+             LIMIT 1`,
+            [gid]
+        );
+        const activeVote = await buildVotePayload(db, voteRes.rows[0], totalMembers);
+
+        const sharedRes = await db.query(
+            `SELECT ws.*, uf.name AS from_name, ut.name AS to_name
+             FROM work_sharing ws
+             JOIN users uf ON uf.id = ws.from_id
+             JOIN users ut ON ut.id = ws.to_id
+             WHERE ws.gid = $1 AND (ws.from_id = $2 OR ws.to_id = $2)
+             ORDER BY ws.created_at DESC`,
+            [gid, userId]
+        );
+
+        const historyRes = await db.query(
+            `SELECT * FROM sakhi_history
+             WHERE user_id = $1
+             ORDER BY created_at DESC`,
+            [userId]
+        );
+
+        const totalEarnings = historyRes.rows.reduce(
+            (sum, row) => sum + Number(row.money_earned || 0),
+            0
+        );
+
+        const announcementsRes = await db.query(
+            `SELECT broadcast_id AS id, title, message, channel, created_at AS "sentAt"
+             FROM broadcast_messages
+             WHERE gid = $1
+             ORDER BY created_at DESC
+             LIMIT 20`,
+            [gid]
+        );
+
+        return res.json({
+            personalData: {
+                id: p.id,
+                gid: p.gid,
+                name: p.name,
+                phoneNumber: p.phone_number,
+                work: p.work,
+                workDuration: p.work_duration,
+                happinessScore: Number(p.happiness_score),
+            },
+            groupInfo: g
+                ? {
+                      gid: g.gid,
+                      groupName: g.group_name,
+                      workGroupCanDo: g.group_work,
+                      leaderName: g.leader_name,
+                      phone: g.phone,
+                      email: g.email,
+                      address: g.address,
+                      pincode: g.pincode,
+                  }
+                : null,
+            peers: peersRes.rows,
+            currentStatus: scs
+                ? {
+                      id: scs.user_id,
+                      name: scs.name,
+                      currentTaskId: scs.current_task_id,
+                      assignedUnits: scs.assigned_units,
+                      completedUnits: scs.completed_units,
+                      percentCompleted: Number(scs.percent_completed),
+                      sharing: scs.sharing,
+                      remainingDuration: scs.remaining_duration,
+                      lastUpdateChannel: scs.last_update_channel,
+                  }
+                : null,
+            activeVote,
+            sharedWork: sharedRes.rows.map((r) => ({
+                fromId: r.from_id,
+                fromName: r.from_name,
+                toId: r.to_id,
+                toName: r.to_name,
+                sharedTaskId: r.shared_task_id,
+                amountOfWorkShared: r.amount_of_work_shared,
+                moneyValueOfShare: Number(r.money_value_of_share),
+                percentTaskCompleted: Number(r.percent_task_completed),
+            })),
+            history: historyRes.rows.map((h) => ({
+                taskId: h.task_id,
+                taskType: h.task_type,
+                happinessScore: Number(h.happiness_score),
+                timeTaken: h.time_taken,
+                moneyEarned: Number(h.money_earned),
+                paymentStatus: h.payment_status,
+                vote: h.vote,
+            })),
+            totalEarnings,
+            announcements: announcementsRes.rows,
+        });
+    } catch (err) {
+        console.error('[Sakhi Dashboard Error]', err);
+        return res.status(500).json({ error: 'Failed to load Sakhi dashboard.' });
+    }
+});
+
+// PATCH /api/sakhi/progress
+router.patch('/progress', async (req, res) => {
+    try {
+        const userId = req.user.id;
+        const gid = req.user.gid;
+        const {
+            completedUnits,
+            percentCompleted,
+            remainingDuration,
+            lastUpdateChannel = 'App',
+        } = req.body || {};
+
+        const pct = Math.min(100, Math.max(0, Number(percentCompleted) || 0));
+        const units = completedUnits !== undefined ? Math.max(0, Number(completedUnits) || 0) : null;
+
+        const updateRes = await db.query(
+            `UPDATE sakhi_current_status
+             SET completed_units = COALESCE($1, completed_units),
+                 percent_completed = $2,
+                 remaining_duration = COALESCE($3, remaining_duration),
+                 last_update_channel = $4,
+                 updated_at = NOW()
+             WHERE user_id = $5 AND gid = $6
+             RETURNING *`,
+            [units, pct, remainingDuration || null, lastUpdateChannel, userId, gid]
+        );
+
+        if (updateRes.rows.length === 0) {
+            return res.status(404).json({ error: 'Sakhi current status row not found.' });
+        }
+
+        const updated = updateRes.rows[0];
+        emitGroupEvent(gid, 'PROGRESS_UPDATED', {
+            userId,
+            percentCompleted: Number(updated.percent_completed),
+            completedUnits: updated.completed_units,
+            remainingDuration: updated.remaining_duration,
+            lastUpdateChannel: updated.last_update_channel,
+        });
+
+        return res.json({ currentStatus: updated });
+    } catch (err) {
+        console.error('[Sakhi Progress Error]', err);
+        return res.status(500).json({ error: 'Failed to update task progress.' });
+    }
+});
+
+// POST /api/sakhi/share-work
+router.post('/share-work', async (req, res) => {
+    try {
+        const { toId, sharedTaskId, amountOfWorkShared, moneyValueOfShare, idempotencyKey } = req.body || {};
+        const result = await transferWorkShare({
+            gid: req.user.gid,
+            fromId: req.user.id,
+            toId,
+            sharedTaskId,
+            amountOfWorkShared,
+            moneyValueOfShare,
+            idempotencyKey,
+        });
+
+        emitGroupEvent(req.user.gid, 'WORK_SHARED', result.share);
+        return res.status(result.deduplicated ? 200 : 201).json(result);
+    } catch (err) {
+        if (err.statusCode) {
+            return res.status(err.statusCode).json({ error: err.message });
+        }
+        console.error('[Share Work Error]', err);
+        return res.status(500).json({ error: 'Failed to share work atomically.' });
+    }
+});
+
+// POST /api/sakhi/votes/:voteId
+router.post('/votes/:voteId', async (req, res) => {
+    const { voteId } = req.params;
+    const choice = String(req.body?.choice || '').toUpperCase();
+    const channel = req.body?.channel === 'IVR' ? 'IVR' : 'App';
+
+    if (choice !== 'YES' && choice !== 'NO') {
+        return res.status(400).json({ error: "Choice must be 'YES' or 'NO'." });
+    }
+
+    try {
+        const result = await db.withTransaction(async (client) => {
+            const voteRes = await client.query(
+                'SELECT * FROM votes WHERE vote_id = $1 AND gid = $2 FOR UPDATE',
+                [voteId, req.user.gid]
+            );
+            if (voteRes.rows.length === 0) {
+                const err = new Error('Vote not found in your group.');
+                err.statusCode = 404;
+                throw err;
+            }
+            const voteRow = voteRes.rows[0];
+            if (voteRow.status === 'closed' || voteRow.status === 'rejected') {
+                const err = new Error(`Vote is already ${voteRow.status}.`);
+                err.statusCode = 409;
+                throw err;
+            }
+
+            // PRIMARY KEY (vote_id, user_id) enforces 1 vote per Sakhi under concurrent clicks
+            await client.query(
+                `INSERT INTO vote_responses (vote_id, user_id, choice, channel, call_status)
+                 VALUES ($1, $2, $3, $4, 'answered')
+                 ON CONFLICT (vote_id, user_id) DO NOTHING`,
+                [voteId, req.user.id, choice, channel]
+            );
+
+            const countRes = await client.query(
+                'SELECT COUNT(*)::int AS total FROM sakhi_profiles WHERE gid = $1',
+                [req.user.gid]
+            );
+            const totalMembers = countRes.rows[0]?.total || 0;
+
+            const yesRes = await client.query(
+                "SELECT COUNT(*)::int AS yes_cnt FROM vote_responses WHERE vote_id = $1 AND choice = 'YES'",
+                [voteId]
+            );
+            const yesCount = yesRes.rows[0]?.yes_cnt || 0;
+
+            let nextStatus = voteRow.status;
+            if (totalMembers > 0 && yesCount > totalMembers / 2) {
+                nextStatus = 'passed';
+                await client.query("UPDATE votes SET status = 'passed' WHERE vote_id = $1", [voteId]);
+            }
+
+            const updatedVoteRes = await client.query('SELECT * FROM votes WHERE vote_id = $1', [voteId]);
+            return buildVotePayload(client, updatedVoteRes.rows[0], totalMembers);
+        });
+
+        emitGroupEvent(req.user.gid, 'VOTE_CAST', result);
+        return res.json({ vote: result });
+    } catch (err) {
+        if (err.statusCode) {
+            return res.status(err.statusCode).json({ error: err.message });
+        }
+        console.error('[Sakhi Vote Error]', err);
+        return res.status(500).json({ error: 'Failed to record vote.' });
+    }
+});
+
+module.exports = router;

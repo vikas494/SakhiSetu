@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import { useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import {
     Users,
@@ -13,6 +13,7 @@ import {
     UserCheck,
 } from 'lucide-react';
 import Navbar from '../components/Navbar';
+import { apiRequest, setStoredAuth } from '../api/client';
 
 const INTERFACES = [
     {
@@ -53,20 +54,18 @@ export default function AuthPage() {
     const navigate = useNavigate();
     const [searchParams, setSearchParams] = useSearchParams();
 
-    const [selectedRole, setSelectedRole] = useState(null);
+    const [selectedRole, setSelectedRole] = useState(() => {
+        const paramRole = searchParams.get('role');
+        if (!paramRole) return null;
+        const normalized = paramRole === 'supplier' ? 'seller' : paramRole;
+        return INTERFACES.find((item) => item.id === normalized) || null;
+    });
     const [userId, setUserId] = useState('');
     const [password, setPassword] = useState('');
     const [showPassword, setShowPassword] = useState(false);
     const [statusMessage, setStatusMessage] = useState('');
-
-    // Auto-open modal if navigated from AboutPage with ?role=...
-    useEffect(() => {
-        const paramRole = searchParams.get('role');
-        if (!paramRole) return;
-        const normalized = paramRole === 'supplier' ? 'seller' : paramRole;
-        const match = INTERFACES.find((item) => item.id === normalized);
-        if (match) setSelectedRole(match);
-    }, [searchParams]);
+    const [errorMessage, setErrorMessage] = useState('');
+    const [submitting, setSubmitting] = useState(false);
 
     const openModal = (roleObj) => {
         setSelectedRole(roleObj);
@@ -84,13 +83,35 @@ export default function AuthPage() {
         }
     };
 
-    const handleLogin = (e) => {
+    const handleLogin = async (e) => {
         e.preventDefault();
-        if (!userId.trim() || !password.trim()) return;
-        // Backend API call will be wired here in the Backend phase (no dummy data used)
-        setStatusMessage(
-            `Login payload ready for ${selectedRole.title} (${userId.trim()}). Backend authentication will be connected next.`
-        );
+        if (!userId.trim() || !password.trim() || !selectedRole) return;
+        setErrorMessage('');
+        setStatusMessage('');
+        setSubmitting(true);
+
+        try {
+            const data = await apiRequest('/auth/login', {
+                method: 'POST',
+                body: {
+                    role: selectedRole.id,
+                    id: userId.trim(),
+                    password,
+                },
+            });
+            setStoredAuth(data.token, data.user);
+            const routeMap = {
+                sakhi: '/sakhi',
+                leader: '/leader',
+                buyer: '/buyer',
+                seller: '/seller',
+            };
+            navigate(routeMap[data.user.role] || '/auth');
+        } catch (err) {
+            setErrorMessage(err.message || 'Sign in failed.');
+        } finally {
+            setSubmitting(false);
+        }
     };
 
     return (
@@ -244,6 +265,12 @@ export default function AuthPage() {
                                 </div>
                             </div>
 
+                            {errorMessage && (
+                                <div className="mt-4 rounded-xl border border-rose-300 bg-rose-50 px-3.5 py-2.5 text-xs font-medium text-rose-800">
+                                    {errorMessage}
+                                </div>
+                            )}
+
                             {statusMessage && (
                                 <div className="mt-4 rounded-xl border border-[#0F8B78]/30 bg-emerald-50 px-3.5 py-2.5 text-xs font-medium text-emerald-900">
                                     {statusMessage}
@@ -253,9 +280,10 @@ export default function AuthPage() {
                             {/* Login Button */}
                             <button
                                 type="submit"
-                                className="mt-6 w-full rounded-xl bg-[#072B27] py-3 text-sm font-semibold text-white shadow-md transition hover:bg-[#0D3F39]"
+                                disabled={submitting}
+                                className="mt-6 w-full rounded-xl bg-[#072B27] py-3 text-sm font-semibold text-white shadow-md transition hover:bg-[#0D3F39] disabled:opacity-60"
                             >
-                                Login
+                                {submitting ? 'Signing in...' : 'Login'}
                             </button>
 
                             {/* Directly below Login Button: Sign Up / Register Redirect */}

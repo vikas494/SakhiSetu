@@ -1,4 +1,3 @@
-import React, { useState } from 'react';
 import {
     User,
     Phone,
@@ -9,11 +8,14 @@ import {
     Star,
     Share2,
     Wallet,
+    MapPin,
+    Mail,
 } from 'lucide-react';
+import { useGroupSync } from '../shared/context/GroupSyncContext';
 
 /* 1. ACCOUNT PAGE — Exact Columns from Workers(Sakhis) -> personal Data */
 export function SakhiAccount() {
-    const [personalData] = useState(null);
+    const { personalData } = useGroupSync();
 
     const fields = [
         { label: 'ID (Personal ID)', value: personalData?.id, icon: Hash },
@@ -86,7 +88,7 @@ export function SakhiAccount() {
 
 /* 2. SHARED WORK PAGE — Exact Columns from Sharing Table */
 export function SakhiSharedWork() {
-    const [sharedRecords] = useState([]);
+    const { sharedWork: sharedRecords } = useGroupSync();
 
     const totalShareValue = sharedRecords.reduce(
         (sum, item) => sum + (Number(item.moneyValueOfShare) || 0),
@@ -155,12 +157,11 @@ export function SakhiSharedWork() {
 
 /* 3. TOTAL EARNINGS PAGE — Cumulative Amount + Task-by-Task Breakdown */
 export function SakhiTotalEarnings() {
-    const [earningsHistory] = useState([]);
+    const { history: earningsHistory, totalEarnings: syncedTotal } = useGroupSync();
 
-    const totalEarned = earningsHistory.reduce(
-        (sum, item) => sum + (Number(item.moneyEarned) || 0),
-        0
-    );
+    const totalEarned =
+        syncedTotal ||
+        earningsHistory.reduce((sum, item) => sum + (Number(item.moneyEarned) || 0), 0);
 
     return (
         <div className="space-y-6">
@@ -210,6 +211,69 @@ export function SakhiTotalEarnings() {
                     </table>
                 </div>
             </div>
+        </div>
+    );
+}
+
+/* 4. GROUP DETAILS PAGE — Synced from GroupSyncContext */
+export function SakhiGroup() {
+    const { groupInfo, members } = useGroupSync();
+
+    const groupFields = [
+        { label: 'Group Name', value: groupInfo?.groupName, icon: Users },
+        { label: 'Group ID (GID)', value: groupInfo?.gid || groupInfo?.groupId, icon: Hash },
+        { label: 'Work Group Can Do', value: groupInfo?.workGroupCanDo, icon: Briefcase },
+        { label: 'Group Leader', value: groupInfo?.leaderName, icon: User },
+        { label: 'Leader Phone', value: groupInfo?.phone, icon: Phone },
+        { label: 'Leader Email', value: groupInfo?.email, icon: Mail },
+        { label: 'Address', value: groupInfo?.address, icon: MapPin },
+        { label: 'Active Members Synced', value: members.length > 0 ? String(members.length) : null, icon: Users },
+    ];
+
+    return (
+        <div className="space-y-6">
+            <div>
+                <span className="text-xs font-bold uppercase tracking-widest text-[#0F8B78]">
+                    Self-Help Group Directory
+                </span>
+                <h1 className="mt-1 font-serif text-2xl font-bold sm:text-3xl">
+                    {groupInfo?.groupName || 'Connected Group'}
+                </h1>
+            </div>
+
+            {!groupInfo && members.length === 0 ? (
+                <div className="rounded-2xl border border-dashed border-[#072B27]/20 bg-white p-10 text-center">
+                    <Users className="mx-auto h-10 w-10 text-[#072B27]/30" />
+                    <h2 className="mt-3 font-serif text-lg font-bold">No Group Loaded Yet</h2>
+                    <p className="mt-1 text-xs text-[#072B27]/65">
+                        Once your SHG Leader profile and group roster are synced from the backend, group details will appear here.
+                    </p>
+                </div>
+            ) : (
+                <div className="grid gap-4 sm:grid-cols-2">
+                    {groupFields.map((item) => {
+                        const Icon = item.icon;
+                        return (
+                            <div
+                                key={item.label}
+                                className="flex items-start gap-3.5 rounded-2xl border border-[#072B27]/12 bg-white p-4 shadow-sm"
+                            >
+                                <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-[#072B27]/5 text-[#0F8B78]">
+                                    <Icon className="h-5 w-5" />
+                                </div>
+                                <div>
+                                    <p className="text-[11px] font-semibold uppercase tracking-wider text-[#072B27]/60">
+                                        {item.label}
+                                    </p>
+                                    <p className="mt-1 text-sm font-bold text-[#072B27]">
+                                        {item.value ?? '—'}
+                                    </p>
+                                </div>
+                            </div>
+                        );
+                    })}
+                </div>
+            )}
         </div>
     );
 }
